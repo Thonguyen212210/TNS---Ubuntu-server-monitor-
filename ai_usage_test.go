@@ -240,7 +240,7 @@ func TestMacSyncSignalAndInstallScript(t *testing.T) {
 		t.Fatalf("expected 200 for valid install script, got %d", recOK.Code)
 	}
 	body := recOK.Body.String()
-	if !strings.Contains(body, "https://hub.example.com") || !strings.Contains(body, "-ai-daemon") || !strings.Contains(body, key) {
+	if !strings.Contains(body, "https://hub.example.com") || !strings.Contains(body, "-ai-daemon") || !strings.Contains(body, "contabo-ai-sync") || !strings.Contains(body, key) {
 		t.Fatalf("unexpected installer script contents:\n%s", body)
 	}
 
@@ -292,10 +292,20 @@ func TestResolveIngestKeyFileFallback(t *testing.T) {
 	if err := os.MkdirAll(tnsDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(tnsDir, "ai-ingest-key"), []byte("abc123filekey\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(tnsDir, "ai-ingest-key"), []byte("legacykey\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := resolveIngestKey(""); got != "abc123filekey" {
-		t.Fatalf("expected file fallback key, got %q", got)
+	if got := resolveIngestKey(""); got != "legacykey" {
+		t.Fatalf("expected legacy .tns fallback key, got %q", got)
+	}
+	cmDir := filepath.Join(tmpHome, ".contabo-monitor")
+	if err := os.MkdirAll(cmDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cmDir, "ai-ingest-key"), []byte("newkey123\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveIngestKey(""); got != "newkey123" {
+		t.Fatalf("expected .contabo-monitor key priority, got %q", got)
 	}
 }

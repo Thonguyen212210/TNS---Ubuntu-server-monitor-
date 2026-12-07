@@ -1,4 +1,5 @@
 tns
+contabo-monitor
 dist/
 node_modules/
 *.log

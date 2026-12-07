@@ -289,7 +289,7 @@ var demoSvcs = []Service{
 	{"systemd-resolved.service", "loaded", "active", "running", "Network Name Resolution", "enabled"},
 	{"rsyslog.service", "loaded", "active", "running", "System Logging Service", "enabled"},
 	{"unattended-upgrades.service", "loaded", "active", "running", "Unattended Upgrades Shutdown", "enabled"},
-	{"tns.service", "loaded", "active", "running", "TNS server panel", "enabled"},
+	{"contabo-monitor.service", "loaded", "active", "running", "Contabo Server Monitor", "enabled"},
 	{"snapd.service", "loaded", "inactive", "dead", "Snap Daemon", "disabled"},
 }
 

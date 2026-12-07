@@ -24,7 +24,7 @@ import (
 //go:embed web
 var webFS embed.FS
 
-const appVersion = "1.3.10"
+const appVersion = "1.3.11"
 
 var (
 	flagAddr      = flag.String("addr", ":1611", "listen address")

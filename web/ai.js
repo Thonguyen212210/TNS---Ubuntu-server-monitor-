@@ -543,7 +543,7 @@ pages.ai = {
               <b>Connect / Sync Any Mac (1-Line Terminal Installer)</b>
               <button type="button" class="btn sm" id="aiCopyMacCmdBtn">${ico('edit', 'sm')}Copy Command</button>
             </div>
-            <div class="dim" style="font-size:12px;margin-bottom:8px">Installs background LaunchAgent (<span class="mono">~/.local/bin/tns</span>) on Apple Silicon or Intel Mac: pushes local Claude projects every 5m &amp; wakes up immediately when clicking <b>Sync Macs</b>.</div>
+            <div class="dim" style="font-size:12px;margin-bottom:8px">Installs background LaunchAgent (<span class="mono">~/.local/bin/contabo-ai-sync</span>) on Apple Silicon or Intel Mac: pushes local Claude projects every 5m &amp; wakes up immediately when clicking <b>Sync Macs</b>.</div>
             <pre class="mono" id="aiMacCmdPre" style="margin:0;padding:10px;border-radius:8px;background:var(--panel-2);border:1px solid var(--line);overflow:auto;font-size:11.5px;white-space:pre-wrap;word-break:break-all">${esc(d.installCmd || 'Ingest key unavailable')}</pre>
           </div>`;
 

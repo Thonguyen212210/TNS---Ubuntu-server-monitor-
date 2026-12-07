@@ -352,9 +352,11 @@ func resolveIngestKey(explicit string) string {
 		return k
 	}
 	for _, h := range candidateHomes() {
-		if b, err := os.ReadFile(filepath.Join(h, ".tns", "ai-ingest-key")); err == nil {
-			if k := strings.TrimSpace(string(b)); k != "" {
-				return k
+		for _, sub := range []string{".contabo-monitor", ".tns"} {
+			if b, err := os.ReadFile(filepath.Join(h, sub, "ai-ingest-key")); err == nil {
+				if k := strings.TrimSpace(string(b)); k != "" {
+					return k
+				}
 			}
 		}
 	}
@@ -1153,8 +1155,8 @@ func handleAIMacsStatus(w http.ResponseWriter, r *http.Request) {
 		installURL = origin + "/api/ai/mac-install.sh?key=" + url.QueryEscape(key)
 		installCmd = fmt.Sprintf(`curl -fsSL "%s" | bash`, installURL)
 	}
-	_, errArm64 := os.Stat(filepath.Join(dataDir, "bin", "tns-darwin-arm64"))
-	_, errAmd64 := os.Stat(filepath.Join(dataDir, "bin", "tns-darwin-amd64"))
+	hasArm64 := findDarwinBinaryPath("arm64") != ""
+	hasAmd64 := findDarwinBinaryPath("amd64") != ""
 
 	aiMacSyncMu.Lock()
 	reqAt := aiMacSyncRequestedAt
@@ -1170,8 +1172,8 @@ func handleAIMacsStatus(w http.ResponseWriter, r *http.Request) {
 		"syncEpoch":       aiMacSyncEpoch.Load(),
 		"lastRequestedAt": reqStr,
 		"installCmd":      installCmd,
-		"hasDarwinArm64":  errArm64 == nil,
-		"hasDarwinAmd64":  errAmd64 == nil,
+		"hasDarwinArm64":  hasArm64,
+		"hasDarwinAmd64":  hasAmd64,
 	})
 }
 
@@ -1339,33 +1341,37 @@ case "$ARCH_RAW" in
   *) echo "Unsupported macOS architecture: $ARCH_RAW" >&2; exit 1 ;;
 esac
 
-mkdir -p "$HOME/.tns" "$HOME/.local/bin" "$HOME/Library/LaunchAgents"
-printf '%%s\n' "$KEY" > "$HOME/.tns/ai-ingest-key"
-chmod 600 "$HOME/.tns/ai-ingest-key"
+mkdir -p "$HOME/.contabo-monitor" "$HOME/.local/bin" "$HOME/Library/LaunchAgents"
+printf '%%s\n' "$KEY" > "$HOME/.contabo-monitor/ai-ingest-key"
+chmod 600 "$HOME/.contabo-monitor/ai-ingest-key"
 
 TMP_BIN="$(mktemp)"
 trap 'rm -f "$TMP_BIN"' EXIT
-echo "Downloading TNS Mac AI Sync agent ($ARCH)..."
+echo "Downloading Contabo AI Sync agent ($ARCH)..."
 curl -fsSL "$HUB_URL/api/ai/mac-binary?arch=$ARCH&key=$KEY" -o "$TMP_BIN"
 chmod 755 "$TMP_BIN"
 xattr -d com.apple.quarantine "$TMP_BIN" 2>/dev/null || true
-mv "$TMP_BIN" "$HOME/.local/bin/tns"
+mv "$TMP_BIN" "$HOME/.local/bin/contabo-ai-sync"
 
 echo "Running initial Claude project token sync..."
-"$HOME/.local/bin/tns" -push-ai "$HUB_URL"
+"$HOME/.local/bin/contabo-ai-sync" -push-ai "$HUB_URL"
 
 UID_NUM="$(id -u)"
-PLIST="$HOME/Library/LaunchAgents/vn.thonguyenstudio.tns-ai-sync.plist"
+# Clean up legacy agent name if upgrading
+launchctl bootout "gui/$UID_NUM/vn.thonguyenstudio.tns-ai-sync" 2>/dev/null || true
+rm -f "$HOME/Library/LaunchAgents/vn.thonguyenstudio.tns-ai-sync.plist" "$HOME/.local/bin/tns"
+
+PLIST="$HOME/Library/LaunchAgents/vn.thonguyenstudio.contabo-ai-sync.plist"
 cat > "$PLIST" <<PLIST_EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>vn.thonguyenstudio.tns-ai-sync</string>
+  <string>vn.thonguyenstudio.contabo-ai-sync</string>
   <key>ProgramArguments</key>
   <array>
-    <string>$HOME/.local/bin/tns</string>
+    <string>$HOME/.local/bin/contabo-ai-sync</string>
     <string>-ai-daemon</string>
     <string>$HUB_URL</string>
   </array>
@@ -1381,18 +1387,28 @@ cat > "$PLIST" <<PLIST_EOF
   <key>KeepAlive</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>$HOME/.tns/ai-sync.log</string>
+  <string>$HOME/.contabo-monitor/ai-sync.log</string>
   <key>StandardErrorPath</key>
-  <string>$HOME/.tns/ai-sync.log</string>
+  <string>$HOME/.contabo-monitor/ai-sync.log</string>
 </dict>
 </plist>
 PLIST_EOF
 
-launchctl bootout "gui/$UID_NUM/vn.thonguyenstudio.tns-ai-sync" 2>/dev/null || true
+launchctl bootout "gui/$UID_NUM/vn.thonguyenstudio.contabo-ai-sync" 2>/dev/null || true
 launchctl bootstrap "gui/$UID_NUM" "$PLIST"
-launchctl kickstart -k "gui/$UID_NUM/vn.thonguyenstudio.tns-ai-sync" 2>/dev/null || true
-echo "TNS Mac AI Sync daemon is running and listening for Sync Macs commands from $HUB_URL"
+launchctl kickstart -k "gui/$UID_NUM/vn.thonguyenstudio.contabo-ai-sync" 2>/dev/null || true
+echo "contabo-ai-sync daemon is running and listening for Sync Macs commands from $HUB_URL"
 `, hubURL, key)
+}
+
+func findDarwinBinaryPath(arch string) string {
+	for _, name := range []string{"contabo-ai-sync-darwin-" + arch, "tns-darwin-" + arch} {
+		fp := filepath.Join(dataDir, "bin", name)
+		if st, err := os.Stat(fp); err == nil && !st.IsDir() {
+			return fp
+		}
+	}
+	return ""
 }
 
 func handleAIMacBinary(w http.ResponseWriter, r *http.Request) {
@@ -1405,14 +1421,13 @@ func handleAIMacBinary(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 400, "arch must be arm64 or amd64")
 		return
 	}
-	fp := filepath.Join(dataDir, "bin", "tns-darwin-"+arch)
-	st, err := os.Stat(fp)
-	if err != nil || st.IsDir() {
-		httpErr(w, 404, fmt.Sprintf("macOS binary %s not present on server (%s)", arch, fp))
+	fp := findDarwinBinaryPath(arch)
+	if fp == "" {
+		httpErr(w, 404, fmt.Sprintf("macOS binary %s not present on server (%s)", arch, filepath.Join(dataDir, "bin")))
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", `attachment; filename="tns"`)
+	w.Header().Set("Content-Disposition", `attachment; filename="contabo-ai-sync"`)
 	w.Header().Set("Cache-Control", "no-store")
 	http.ServeFile(w, r, fp)
 }
