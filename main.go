@@ -24,7 +24,7 @@ import (
 //go:embed web
 var webFS embed.FS
 
-const appVersion = "1.3.11"
+const appVersion = "1.4.0"
 
 var (
 	flagAddr      = flag.String("addr", ":1611", "listen address")
@@ -91,6 +91,7 @@ func main() {
 	startLogins()
 	loadNodes()
 	loadRoutes()
+	loadAIRouter()
 	initAzure()
 	initServerMeta()
 	startAIUsageCollector()
@@ -177,6 +178,38 @@ func main() {
 	mux.HandleFunc("GET /api/ai/sync-signal", handleAISyncSignal)
 	mux.HandleFunc("GET /api/ai/mac-install.sh", handleAIMacInstallScript)
 	mux.HandleFunc("GET /api/ai/mac-binary", handleAIMacBinary)
+
+	// Built-in 9Router-style AI Router (always handled by hub; /v1/* authenticates via Router API keys)
+	mux.HandleFunc("GET /api/ai-router/state", auth(handleAIRouterState))
+	mux.HandleFunc("POST /api/ai-router/settings", auth(handleAIRouterSettingsSave))
+	mux.HandleFunc("POST /api/ai-router/accounts", auth(handleAIRouterAccountUpsert))
+	mux.HandleFunc("POST /api/ai-router/accounts/toggle", auth(handleAIRouterAccountToggle))
+	mux.HandleFunc("POST /api/ai-router/accounts/delete", auth(handleAIRouterAccountDelete))
+	mux.HandleFunc("POST /api/ai-router/accounts/clear-cooldown", auth(handleAIRouterClearCooldown))
+	mux.HandleFunc("POST /api/ai-router/accounts/test", auth(handleAIRouterAccountTest))
+	mux.HandleFunc("POST /api/ai-router/accounts/import-local", auth(handleAIRouterImportLocal))
+	mux.HandleFunc("POST /api/ai-router/accounts/import-bulk", auth(handleAIRouterImportBulk))
+	mux.HandleFunc("POST /api/ai-router/keys", auth(handleAIRouterKeyUpsert))
+	mux.HandleFunc("POST /api/ai-router/keys/toggle", auth(handleAIRouterKeyToggle))
+	mux.HandleFunc("POST /api/ai-router/keys/delete", auth(handleAIRouterKeyDelete))
+	mux.HandleFunc("POST /api/ai-router/combos", auth(handleAIRouterComboUpsert))
+	mux.HandleFunc("POST /api/ai-router/combos/delete", auth(handleAIRouterComboDelete))
+	mux.HandleFunc("POST /api/ai-router/test-chat", auth(handleAIRouterTestChat))
+	mux.HandleFunc("POST /api/ai-router/logs/clear", auth(handleAIRouterLogsClear))
+
+	// OpenAI & Anthropic compatible AI Router proxy endpoints
+	mux.HandleFunc("GET /v1/models", handleAIRouterModels)
+	mux.HandleFunc("POST /v1/chat/completions", handleAIRouterChatCompletions)
+	mux.HandleFunc("POST /v1/messages", handleAIRouterAnthropicMessages)
+	mux.HandleFunc("POST /v1/messages/count_tokens", handleAIRouterAnthropicCountTokens)
+	mux.HandleFunc("POST /v1/responses", handleAIRouterResponses)
+	mux.HandleFunc("OPTIONS /v1/{path...}", handleAIRouterOptions)
+	mux.HandleFunc("GET /ai/v1/models", handleAIRouterModels)
+	mux.HandleFunc("POST /ai/v1/chat/completions", handleAIRouterChatCompletions)
+	mux.HandleFunc("POST /ai/v1/messages", handleAIRouterAnthropicMessages)
+	mux.HandleFunc("POST /ai/v1/messages/count_tokens", handleAIRouterAnthropicCountTokens)
+	mux.HandleFunc("POST /ai/v1/responses", handleAIRouterResponses)
+	mux.HandleFunc("OPTIONS /ai/v1/{path...}", handleAIRouterOptions)
 
 	// files (node-aware)
 	mux.HandleFunc("GET /api/files/list", auth(nodeProxy(handleFilesList)))

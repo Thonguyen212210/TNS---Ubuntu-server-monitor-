@@ -42,7 +42,7 @@ const levelColor = p => p >= 90 ? 'var(--bad)' : p >= 70 ? 'var(--warn)' : 'var(
 
 // ================= api =================
 function isHubOnlyPath(path) {
-  return path.startsWith('/api/auth') || path.startsWith('/api/nodes') || path.startsWith('/api/azure') || path.startsWith('/api/routes');
+  return path.startsWith('/api/auth') || path.startsWith('/api/nodes') || path.startsWith('/api/azure') || path.startsWith('/api/routes') || path.startsWith('/api/ai-router');
 }
 async function api(path, opts = {}) {
   const o = { method: opts.method || (opts.body !== undefined ? 'POST' : 'GET'), headers: { 'X-TNS': '1' } };
@@ -472,6 +472,7 @@ function getNav() {
   if (S.azure) {
     const mon = [['dashboard', 'dash', 'Overview'], ['security', 'globe', 'Logins & IPs']];
     if (S.ai) mon.push(['ai', 'ai', 'AI Quota & Cost']);
+    mon.push(['ai-router', 'route', 'AI Router']);
     return [
       ['Azure Cloud', [['azure', 'cloud', 'Infrastructure & Network'], ['tailscale', 'tailscale', 'Tailscale VPN']]],
       ['Monitoring', mon],
@@ -482,6 +483,7 @@ function getNav() {
   }
   const mon = [['dashboard', 'dash', 'Overview'], ['security', 'globe', 'Logins & IPs']];
   if (S.ai) mon.push(['ai', 'ai', 'AI Quota & Cost']);
+  mon.push(['ai-router', 'route', 'AI Router']);
   const secNet = [['firewall', 'shield', 'OS Firewall']];
   if (S.tailscale) secNet.push(['tailscale', 'tailscale', 'Tailscale VPN']);
   return [
@@ -560,7 +562,7 @@ function updateNodeChrome() {
 
   const ban = $('#nodeBanner');
   if (ban) {
-    if (isRemote && curPage !== 'azure' && curPage !== 'routes') {
+    if (isRemote && curPage !== 'azure' && curPage !== 'routes' && curPage !== 'ai-router') {
       ban.classList.remove('hidden');
       ban.innerHTML = `${ico('net', 'sm')}<span>Managing remote server <b>${esc(cur.name)}</b> <span class="mono">(${esc(cur.privateIp || cur.publicIp || '')}${cur.subnet ? ' · ' + esc(cur.subnet) : ''})</span> via <b>${esc(S.host)}</b></span>
         <span style="flex:1"></span>

@@ -264,8 +264,8 @@ func routeDispatch(allowHost string, console http.Handler) http.Handler {
 }
 
 var reservedConsolePaths = []string{
-	"/api", "/ws", "/vendor", "/index.html", "/app.css", "/app.js",
-	"/pages.js", "/azure.js", "/tailscale.js", "/routes.js",
+	"/api", "/v1", "/ai", "/ws", "/vendor", "/index.html", "/app.css", "/app.js",
+	"/pages.js", "/azure.js", "/tailscale.js", "/routes.js", "/ai.js", "/ai_router.js",
 }
 
 func validateDomainRoute(q *DomainRoute, consoleHost string) error {
