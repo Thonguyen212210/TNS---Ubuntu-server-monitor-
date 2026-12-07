@@ -24,7 +24,7 @@ import (
 //go:embed web
 var webFS embed.FS
 
-const appVersion = "1.4.0"
+const appVersion = "1.4.1"
 
 var (
 	flagAddr      = flag.String("addr", ":1611", "listen address")
@@ -189,6 +189,10 @@ func main() {
 	mux.HandleFunc("POST /api/ai-router/accounts/test", auth(handleAIRouterAccountTest))
 	mux.HandleFunc("POST /api/ai-router/accounts/import-local", auth(handleAIRouterImportLocal))
 	mux.HandleFunc("POST /api/ai-router/accounts/import-bulk", auth(handleAIRouterImportBulk))
+	mux.HandleFunc("POST /api/ai-router/oauth/start", auth(handleAIRouterOAuthStart))
+	mux.HandleFunc("POST /api/ai-router/oauth/exchange", auth(handleAIRouterOAuthExchange))
+	mux.HandleFunc("GET /api/ai-router/oauth/status", auth(handleAIRouterOAuthStatus))
+	mux.HandleFunc("GET /api/ai-router/oauth/callback", handleAIRouterOAuthCallback)
 	mux.HandleFunc("POST /api/ai-router/keys", auth(handleAIRouterKeyUpsert))
 	mux.HandleFunc("POST /api/ai-router/keys/toggle", auth(handleAIRouterKeyToggle))
 	mux.HandleFunc("POST /api/ai-router/keys/delete", auth(handleAIRouterKeyDelete))

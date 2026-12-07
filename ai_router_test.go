@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -325,5 +327,197 @@ func TestAIRouterStateRedactsUpstreamSecrets(t *testing.T) {
 	}
 	if !strings.Contains(out, `"hasRefreshToken":true`) {
 		t.Fatalf("expected hasRefreshToken=true in redacted state")
+	}
+}
+
+func makeFakeIDToken(claims map[string]any) string {
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`))
+	b, _ := json.Marshal(claims)
+	pay := base64.RawURLEncoding.EncodeToString(b)
+	return hdr + "." + pay + ".sig"
+}
+
+func TestAIRouterOAuthStartAndExchangeClaude(t *testing.T) {
+	setupTestAIRouter(t)
+
+	var seenVerifier, seenCode, seenState string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		seenVerifier = body["code_verifier"]
+		seenCode = body["code"]
+		seenState = body["state"]
+		writeJSON(w, map[string]any{
+			"access_token":  "sk-ant-oat01-mock-access",
+			"refresh_token": "sk-ant-ort01-mock-refresh",
+			"expires_in":    3600,
+			"account": map[string]string{
+				"email_address": "tu.claude@example.com",
+			},
+		})
+	}))
+	defer srv.Close()
+	oldTokURL := claudeOAuthTokenURL
+	claudeOAuthTokenURL = srv.URL
+	defer func() { claudeOAuthTokenURL = oldTokURL }()
+
+	startReq := httptest.NewRequest(http.MethodPost, "/api/ai-router/oauth/start", strings.NewReader(`{"provider":"claude","tier":1}`))
+	startRec := httptest.NewRecorder()
+	handleAIRouterOAuthStart(startRec, startReq)
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("start status=%d body=%s", startRec.Code, startRec.Body.String())
+	}
+	var startRes struct {
+		FlowID   string `json:"flowId"`
+		AuthURL  string `json:"authUrl"`
+		FlowType string `json:"flowType"`
+	}
+	if err := json.Unmarshal(startRec.Body.Bytes(), &startRes); err != nil {
+		t.Fatal(err)
+	}
+	if startRes.FlowID == "" || startRes.FlowType != "paste_code" || !strings.Contains(startRes.AuthURL, "code_challenge=") {
+		t.Fatalf("unexpected start response: %+v", startRes)
+	}
+	u, _ := url.Parse(startRes.AuthURL)
+	flowState := u.Query().Get("state")
+
+	// Reject state mismatch cleanly
+	badBody, _ := json.Marshal(map[string]string{
+		"flowId": startRes.FlowID,
+		"code":   "authcode123#wrongstate",
+	})
+	badRec := httptest.NewRecorder()
+	handleAIRouterOAuthExchange(badRec, httptest.NewRequest(http.MethodPost, "/api/ai-router/oauth/exchange", bytes.NewReader(badBody)))
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on state mismatch, got %d", badRec.Code)
+	}
+
+	// Valid Anthropic code#state paste
+	okBody, _ := json.Marshal(map[string]string{
+		"flowId": startRes.FlowID,
+		"code":   "authcode123#" + flowState,
+	})
+	okRec := httptest.NewRecorder()
+	handleAIRouterOAuthExchange(okRec, httptest.NewRequest(http.MethodPost, "/api/ai-router/oauth/exchange", bytes.NewReader(okBody)))
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("exchange status=%d body=%s", okRec.Code, okRec.Body.String())
+	}
+	if seenCode != "authcode123" || seenState != flowState || seenVerifier == "" {
+		t.Fatalf("missing PKCE parameters sent to token endpoint")
+	}
+
+	var exRes struct {
+		Account AIRouterAccountPublic `json:"account"`
+	}
+	if err := json.Unmarshal(okRec.Body.Bytes(), &exRes); err != nil {
+		t.Fatal(err)
+	}
+	if exRes.Account.Email != "tu.claude@example.com" || !exRes.Account.HasRefreshToken || exRes.Account.Provider != "claude" {
+		t.Fatalf("unexpected saved claude account: %+v", exRes.Account)
+	}
+}
+
+func TestAIRouterOAuthCallbackAndJWTMetadata(t *testing.T) {
+	setupTestAIRouter(t)
+
+	codexTok := makeFakeIDToken(map[string]any{
+		"email": "tu.codex@example.com",
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": "acct_cgpt_999",
+		},
+	})
+	googleTok := makeFakeIDToken(map[string]any{
+		"email": "tu.google@example.com",
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		q, _ := url.ParseQuery(string(b))
+		if q.Get("client_id") == "google-client-1" {
+			writeJSON(w, map[string]any{
+				"access_token":  "ya29.mock-google",
+				"refresh_token": "1//mock-google-rt",
+				"id_token":      googleTok,
+				"expires_in":    3600,
+			})
+			return
+		}
+		writeJSON(w, map[string]any{
+			"access_token":  "eyJ.mock-codex",
+			"refresh_token": "rt-mock-codex",
+			"id_token":      codexTok,
+			"expires_in":    3600,
+		})
+	}))
+	defer srv.Close()
+
+	oldCodex := codexOAuthTokenURL
+	oldGoogle := googleOAuthTokenURL
+	codexOAuthTokenURL = srv.URL
+	googleOAuthTokenURL = srv.URL
+	defer func() {
+		codexOAuthTokenURL = oldCodex
+		googleOAuthTokenURL = oldGoogle
+	}()
+
+	// 1. Codex callback URL paste
+	cxStart := httptest.NewRecorder()
+	handleAIRouterOAuthStart(cxStart, httptest.NewRequest(http.MethodPost, "/api/ai-router/oauth/start", strings.NewReader(`{"provider":"codex"}`)))
+	var cxRes struct {
+		FlowID  string `json:"flowId"`
+		AuthURL string `json:"authUrl"`
+	}
+	_ = json.Unmarshal(cxStart.Body.Bytes(), &cxRes)
+	cxU, _ := url.Parse(cxRes.AuthURL)
+	pastedURL := "http://localhost:1455/auth/callback?code=cx_code_1&state=" + cxU.Query().Get("state")
+	cxExBody, _ := json.Marshal(map[string]string{"flowId": cxRes.FlowID, "code": pastedURL})
+	cxExRec := httptest.NewRecorder()
+	handleAIRouterOAuthExchange(cxExRec, httptest.NewRequest(http.MethodPost, "/api/ai-router/oauth/exchange", bytes.NewReader(cxExBody)))
+	if cxExRec.Code != http.StatusOK {
+		t.Fatalf("codex exchange failed: %d %s", cxExRec.Code, cxExRec.Body.String())
+	}
+	var cxSaved struct {
+		Account AIRouterAccountPublic `json:"account"`
+	}
+	_ = json.Unmarshal(cxExRec.Body.Bytes(), &cxSaved)
+	if cxSaved.Account.Email != "tu.codex@example.com" || cxSaved.Account.AccountID != "acct_cgpt_999" {
+		t.Fatalf("expected JWT email & chatgpt_account_id extracted, got %+v", cxSaved.Account)
+	}
+
+	// 2. Google web callback redirect (unauthenticated redirect with cryptographic state)
+	gReq := httptest.NewRequest(http.MethodPost, "https://contabo_manager.thonguyenstudio.io.vn/api/ai-router/oauth/start",
+		strings.NewReader(`{"provider":"google","clientId":"google-client-1","clientSecret":"sec-1"}`))
+	gReq.Header.Set("X-Forwarded-Proto", "https")
+	gReq.Host = "contabo_manager.thonguyenstudio.io.vn"
+	gStart := httptest.NewRecorder()
+	handleAIRouterOAuthStart(gStart, gReq)
+	if gStart.Code != http.StatusOK {
+		t.Fatalf("google start failed: %d %s", gStart.Code, gStart.Body.String())
+	}
+	var gRes struct {
+		FlowID      string `json:"flowId"`
+		AuthURL     string `json:"authUrl"`
+		RedirectURI string `json:"redirectUri"`
+		FlowType    string `json:"flowType"`
+	}
+	_ = json.Unmarshal(gStart.Body.Bytes(), &gRes)
+	if gRes.FlowType != "web_callback" || gRes.RedirectURI != "https://contabo_manager.thonguyenstudio.io.vn/api/ai-router/oauth/callback" {
+		t.Fatalf("unexpected google start response: %+v", gRes)
+	}
+	gU, _ := url.Parse(gRes.AuthURL)
+	cbRec := httptest.NewRecorder()
+	handleAIRouterOAuthCallback(cbRec, httptest.NewRequest(http.MethodGet, "/api/ai-router/oauth/callback?code=g_code_1&state="+gU.Query().Get("state"), nil))
+	if cbRec.Code != http.StatusOK || !strings.Contains(cbRec.Body.String(), "AI Account Connected") {
+		t.Fatalf("expected HTML confirmation on callback, got %d %s", cbRec.Code, cbRec.Body.String())
+	}
+	stRec := httptest.NewRecorder()
+	handleAIRouterOAuthStatus(stRec, httptest.NewRequest(http.MethodGet, "/api/ai-router/oauth/status?flowId="+gRes.FlowID, nil))
+	var stOut struct {
+		Done    bool                   `json:"done"`
+		Account *AIRouterAccountPublic `json:"account"`
+	}
+	_ = json.Unmarshal(stRec.Body.Bytes(), &stOut)
+	if !stOut.Done || stOut.Account == nil || stOut.Account.Email != "tu.google@example.com" {
+		t.Fatalf("expected completed flow status with Google email, got %+v", stOut)
 	}
 }

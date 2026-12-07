@@ -499,8 +499,14 @@ pages['ai-router'] = {
       const provs = (st && st.providers) || [];
       const curProv = existing ? existing.provider : 'claude';
       const curAuth = existing ? existing.authMode : 'api_key';
+      let curFlow = null;
+      let oauthPollTimer = null;
+      const stopOAuthPoll = () => {
+        if (oauthPollTimer) { clearInterval(oauthPollTimer); oauthPollTimer = null; }
+      };
       const m = openModal({
         title: existing ? `Edit Account · ${esc(existing.label)}` : 'Add AI Provider Account',
+        onClose: stopOAuthPoll,
         body: `<form class="form" id="arAccForm">
           <div class="grid g2" style="gap:10px">
             <label class="field"><span>Provider</span>
@@ -533,7 +539,26 @@ pages['ai-router'] = {
           </div>
 
           <div id="arOAuthWrap" class="hidden">
-            <label class="field"><span>OAuth Access Token ${existing ? '(leave blank to keep existing)' : '*'}</span>
+            <div id="arOAuthLinkCard" style="padding:12px;border-radius:10px;background:var(--panel-2);border:1px solid var(--line);margin-bottom:12px">
+              <div class="row" style="justify-content:space-between;gap:8px;margin-bottom:6px">
+                <b style="font-size:13px">${ico('link', 'sm')} Quick OAuth Login Link</b>
+                <button type="button" class="btn sm primary" id="arOAuthGenBtn">${ico('route', 'sm')}Generate Login Link</button>
+              </div>
+              <div class="dim" id="arOAuthHelp" style="font-size:12px;line-height:1.45"></div>
+              <div id="arOAuthStepBox" class="hidden" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)">
+                <div class="dim" id="arOAuthInstr" style="font-size:12px;margin-bottom:8px;color:var(--txt)"></div>
+                <div class="row" style="gap:6px;margin-bottom:8px">
+                  <input type="text" readonly class="mono" id="arOAuthUrlOut" style="flex:1;min-width:160px;font-size:11.5px">
+                  <button type="button" class="btn sm" id="arOAuthCopyBtn">Copy Link</button>
+                  <a class="btn sm primary" id="arOAuthOpenBtn" href="#" target="_blank" rel="noopener noreferrer">Open Login ↗</a>
+                </div>
+                <div class="row" style="gap:6px">
+                  <input type="text" class="mono" id="arOAuthCodeIn" style="flex:1;min-width:180px;font-size:12px" autocomplete="off" spellcheck="false" placeholder="Paste code#state or redirected callback URL…">
+                  <button type="button" class="btn sm ok" id="arOAuthExchBtn">${ico('check', 'sm')}Exchange &amp; Save</button>
+                </div>
+              </div>
+            </div>
+            <label class="field"><span>OAuth Access Token ${existing ? '(leave blank to keep existing)' : '(or auto-filled via Login Link above)'}</span>
               <input name="accessToken" type="password" class="mono" autocomplete="off" placeholder="sk-ant-oat01-... / eyJ... / ya29...">
             </label>
             <div class="grid g2" style="gap:10px;margin-top:8px">
@@ -589,12 +614,29 @@ pages['ai-router'] = {
       });
 
       const f = $('#arAccForm', m);
+      const resetOAuthUI = () => {
+        stopOAuthPoll();
+        curFlow = null;
+        $('#arOAuthStepBox', m).classList.add('hidden');
+        $('#arOAuthCodeIn', m).value = '';
+        $('#arOAuthUrlOut', m).value = '';
+      };
       const syncFields = () => {
         const p = f.provider.value;
         const am = f.authMode.value;
         const sp = provs.find(x => x.id === p);
         $('#arApiKeyWrap', m).classList.toggle('hidden', am === 'oauth');
         $('#arOAuthWrap', m).classList.toggle('hidden', am !== 'oauth');
+        const supportsOAuthLink = (p === 'claude' || p === 'codex' || p === 'google');
+        $('#arOAuthLinkCard', m).classList.toggle('hidden', !supportsOAuthLink);
+        if (p === 'claude') {
+          $('#arOAuthHelp', m).innerHTML = 'Sign in directly with your <b>Claude Pro / Max</b> subscription via Claude PKCE (no Client ID required).';
+        } else if (p === 'codex') {
+          $('#arOAuthHelp', m).innerHTML = 'Sign in directly with <b>ChatGPT Plus / Pro</b> via OpenAI Codex PKCE (no Client ID required).';
+        } else if (p === 'google') {
+          const cbUrl = location.origin + '/api/ai-router/oauth/callback';
+          $('#arOAuthHelp', m).innerHTML = `Add Authorized Redirect URI <code class="mono" style="user-select:all">${esc(cbUrl)}</code> in Google Cloud Console &amp; fill Client ID (+ Secret if Web app) below, then generate link — or switch Auth Mode to <b>API Key</b> (<code class="mono">AIza...</code>).`;
+        }
         if (sp) {
           f.baseUrl.placeholder = am === 'oauth' && sp.oauthUrl ? sp.oauthUrl : sp.defaultUrl;
           f.defaultModel.placeholder = sp.defaultModel || '';
@@ -602,9 +644,105 @@ pages['ai-router'] = {
         $('#arUrlHint', m).textContent = p === 'custom' ? '(required)' : '(optional override)';
         if (!existing && am === 'oauth' && f.tier.value === '2') f.tier.value = '1';
       };
-      f.provider.onchange = syncFields;
-      f.authMode.onchange = syncFields;
+      f.provider.onchange = () => { resetOAuthUI(); syncFields(); };
+      f.authMode.onchange = () => { resetOAuthUI(); syncFields(); };
       syncFields();
+
+      $('#arOAuthGenBtn', m).onclick = async () => {
+        const btn = $('#arOAuthGenBtn', m);
+        btn.disabled = true;
+        try {
+          resetOAuthUI();
+          const models = f.models.value.split(',').map(s => s.trim()).filter(Boolean);
+          const r = await api('/api/ai-router/oauth/start', {
+            body: {
+              id: existing ? existing.id : '',
+              provider: f.provider.value,
+              label: f.label.value.trim(),
+              email: f.email.value.trim(),
+              clientId: f.clientId.value.trim(),
+              clientSecret: f.clientSecret.value.trim(),
+              accountId: f.accountId.value.trim(),
+              baseUrl: f.baseUrl.value.trim(),
+              defaultModel: f.defaultModel.value.trim(),
+              models,
+              tier: parseInt(f.tier.value, 10) || 1,
+              weight: parseInt(f.weight.value, 10) || 1,
+              note: f.note.value.trim(),
+            },
+          });
+          curFlow = r;
+          $('#arOAuthStepBox', m).classList.remove('hidden');
+          $('#arOAuthInstr', m).textContent = r.instructions || '';
+          $('#arOAuthUrlOut', m).value = r.authUrl || '';
+          $('#arOAuthOpenBtn', m).href = r.authUrl || '#';
+          $('#arOAuthCodeIn', m).placeholder = r.flowType === 'paste_code'
+            ? 'Paste Authentication Code (code#state)…'
+            : 'Paste full redirected callback URL (or ?code=...)…';
+
+          if (r.flowType === 'web_callback') {
+            oauthPollTimer = setInterval(async () => {
+              if (!curFlow || curFlow.flowId !== r.flowId) return;
+              try {
+                const stRes = await api('/api/ai-router/oauth/status?flowId=' + encodeURIComponent(r.flowId));
+                if (stRes.done) {
+                  stopOAuthPoll();
+                  if (stRes.error) {
+                    toastErr(stRes.error);
+                  } else if (stRes.account) {
+                    toast(`Connected ${stRes.account.label} via OAuth`);
+                    m.close();
+                    load();
+                  }
+                }
+              } catch (_) {}
+            }, 2000);
+          }
+          toast('OAuth login link ready');
+        } catch (e) { toastErr(e); }
+        btn.disabled = false;
+      };
+
+      $('#arOAuthCopyBtn', m).onclick = () => {
+        const u = $('#arOAuthUrlOut', m).value;
+        if (u) copyText(u, 'OAuth login link copied');
+      };
+
+      $('#arOAuthExchBtn', m).onclick = async () => {
+        if (!curFlow || !curFlow.flowId) {
+          toastErr('Generate a login link first');
+          return;
+        }
+        const code = $('#arOAuthCodeIn', m).value.trim();
+        if (!code) {
+          toastErr('Paste the Authentication Code or callback URL first');
+          return;
+        }
+        const btn = $('#arOAuthExchBtn', m);
+        btn.disabled = true;
+        try {
+          const models = f.models.value.split(',').map(s => s.trim()).filter(Boolean);
+          const res = await api('/api/ai-router/oauth/exchange', {
+            body: {
+              flowId: curFlow.flowId,
+              code,
+              label: f.label.value.trim(),
+              email: f.email.value.trim(),
+              accountId: f.accountId.value.trim(),
+              baseUrl: f.baseUrl.value.trim(),
+              defaultModel: f.defaultModel.value.trim(),
+              models,
+              tier: parseInt(f.tier.value, 10) || 1,
+              weight: parseInt(f.weight.value, 10) || 1,
+              note: f.note.value.trim(),
+            },
+          });
+          toast(`Connected ${res.account ? res.account.label : 'OAuth account'}`);
+          m.close();
+          load();
+        } catch (e) { toastErr(e); }
+        btn.disabled = false;
+      };
 
       $('#arAccSaveBtn', m).onclick = async () => {
         const models = f.models.value.split(',').map(s => s.trim()).filter(Boolean);

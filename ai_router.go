@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"log"
 	"net/http"
@@ -31,15 +34,21 @@ const (
 	aiRouterMaxKeyLen     = 256
 	aiRouterDefaultCD     = 60 // default cooldown seconds on 429/5xx
 	claudeOAuthClientID   = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
-	claudeOAuthTokenURL   = "https://console.anthropic.com/v1/oauth/token"
 	codexOAuthClientID    = "app_EMoamEEZ73f0CkXaXp7hrann"
-	codexOAuthTokenURL    = "https://auth.openai.com/oauth/token"
-	googleOAuthTokenURL   = "https://oauth2.googleapis.com/token"
 	defaultClaudeBaseURL  = "https://api.anthropic.com"
 	defaultOpenAIBaseURL  = "https://api.openai.com/v1"
 	defaultCodexOAuthBase = "https://chatgpt.com/backend-api/codex"
 	defaultGoogleBaseURL  = "https://generativelanguage.googleapis.com/v1beta/openai"
 	defaultGoogleNative   = "https://generativelanguage.googleapis.com/v1beta"
+)
+
+var (
+	claudeOAuthAuthURL  = "https://claude.ai/oauth/authorize"
+	claudeOAuthTokenURL = "https://console.anthropic.com/v1/oauth/token"
+	codexOAuthAuthURL   = "https://auth.openai.com/oauth/authorize"
+	codexOAuthTokenURL  = "https://auth.openai.com/oauth/token"
+	googleOAuthAuthURL  = "https://accounts.google.com/o/oauth2/v2/auth"
+	googleOAuthTokenURL = "https://oauth2.googleapis.com/token"
 )
 
 type AIRouterAccount struct {
@@ -1981,4 +1990,689 @@ func keyAllowsModel(k *AIRouterAPIKey, reqModel, resolvedModel string) bool {
 		}
 	}
 	return false
+}
+
+// ---------- Built-in OAuth PKCE Login Link & Token Exchange ----------
+
+type aiRouterOAuthFlow struct {
+	FlowID       string
+	State        string
+	Provider     string // claude | codex | google
+	Verifier     string
+	RedirectURI  string
+	ClientID     string
+	ClientSecret string
+	AccountObjID string
+	Label        string
+	Email        string
+	AccountID    string
+	BaseURL      string
+	DefaultModel string
+	Models       []string
+	Tier         int
+	Weight       int
+	Note         string
+	CreatedAt    time.Time
+	ExpiresAt    time.Time
+	Done         bool
+	DoneError    string
+	SavedAccount *AIRouterAccountPublic
+}
+
+var (
+	aiRouterOAuthMu    sync.Mutex
+	aiRouterOAuthFlows = map[string]*aiRouterOAuthFlow{}
+)
+
+func genPKCEPair() (verifier string, challenge string, err error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", "", err
+	}
+	verifier = base64.RawURLEncoding.EncodeToString(b)
+	sum := sha256.Sum256([]byte(verifier))
+	challenge = base64.RawURLEncoding.EncodeToString(sum[:])
+	return verifier, challenge, nil
+}
+
+func sweepExpiredOAuthFlowsLocked(now time.Time) {
+	for id, fl := range aiRouterOAuthFlows {
+		if now.After(fl.ExpiresAt) {
+			delete(aiRouterOAuthFlows, id)
+		}
+	}
+}
+
+func handleAIRouterOAuthStart(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID           string   `json:"id"`
+		Provider     string   `json:"provider"`
+		Label        string   `json:"label"`
+		Email        string   `json:"email"`
+		ClientID     string   `json:"clientId"`
+		ClientSecret string   `json:"clientSecret"`
+		AccountID    string   `json:"accountId"`
+		BaseURL      string   `json:"baseUrl"`
+		DefaultModel string   `json:"defaultModel"`
+		Models       []string `json:"models"`
+		Tier         int      `json:"tier"`
+		Weight       int      `json:"weight"`
+		Note         string   `json:"note"`
+		RedirectURI  string   `json:"redirectUri"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		httpErr(w, 400, "invalid JSON")
+		return
+	}
+	prov := normalizeProvider(req.Provider)
+	if prov != "claude" && prov != "codex" && prov != "google" {
+		httpErr(w, 400, "OAuth login link supports: claude, codex, google (for openai/custom use API Key mode)")
+		return
+	}
+
+	verifier, challenge, err := genPKCEPair()
+	if err != nil {
+		httpErr(w, 500, "failed generating PKCE challenge")
+		return
+	}
+	stBuf := make([]byte, 24)
+	if _, err := rand.Read(stBuf); err != nil {
+		httpErr(w, 500, "failed generating OAuth state")
+		return
+	}
+	state := hex.EncodeToString(stBuf)
+
+	var clientID, redirectURI, authURL, flowType, instructions string
+	q := url.Values{}
+
+	switch prov {
+	case "claude":
+		clientID = strings.TrimSpace(req.ClientID)
+		if clientID == "" {
+			clientID = claudeOAuthClientID
+		}
+		redirectURI = "https://console.anthropic.com/oauth/code/callback"
+		q.Set("code", "true")
+		q.Set("client_id", clientID)
+		q.Set("response_type", "code")
+		q.Set("redirect_uri", redirectURI)
+		q.Set("scope", "org:create_api_key user:profile user:inference")
+		q.Set("code_challenge", challenge)
+		q.Set("code_challenge_method", "S256")
+		q.Set("state", state)
+		authURL = claudeOAuthAuthURL + "?" + q.Encode()
+		flowType = "paste_code"
+		instructions = "1) Open the link and sign in with your Claude Pro/Max account. 2) Copy the Authentication Code (code#state) shown by Anthropic and paste it below."
+	case "codex":
+		clientID = strings.TrimSpace(req.ClientID)
+		if clientID == "" {
+			clientID = codexOAuthClientID
+		}
+		redirectURI = "http://localhost:1455/auth/callback"
+		q.Set("response_type", "code")
+		q.Set("client_id", clientID)
+		q.Set("redirect_uri", redirectURI)
+		q.Set("scope", "openid profile email offline_access")
+		q.Set("code_challenge", challenge)
+		q.Set("code_challenge_method", "S256")
+		q.Set("state", state)
+		q.Set("id_token_add_organizations", "true")
+		q.Set("codex_cli_simplified_flow", "true")
+		q.Set("originator", "codex_cli_rs")
+		authURL = codexOAuthAuthURL + "?" + q.Encode()
+		flowType = "paste_callback"
+		instructions = "1) Open the link and sign in with your ChatGPT account. 2) When the browser redirects to localhost:1455/auth/callback?code=..., copy the full URL from the address bar and paste it below."
+	case "google":
+		clientID = strings.TrimSpace(req.ClientID)
+		if clientID == "" {
+			httpErr(w, 400, "Google OAuth requires your Google Cloud OAuth Client ID (or switch Auth Mode to API Key and paste AIza... from aistudio.google.com)")
+			return
+		}
+		redirectURI = strings.TrimSpace(req.RedirectURI)
+		if redirectURI == "" {
+			redirectURI = effectiveOrigin(r) + "/api/ai-router/oauth/callback"
+		}
+		q.Set("response_type", "code")
+		q.Set("client_id", clientID)
+		q.Set("redirect_uri", redirectURI)
+		q.Set("scope", "openid email https://www.googleapis.com/auth/generative-language.retriever https://www.googleapis.com/auth/cloud-platform")
+		q.Set("access_type", "offline")
+		q.Set("prompt", "consent")
+		q.Set("code_challenge", challenge)
+		q.Set("code_challenge_method", "S256")
+		q.Set("state", state)
+		authURL = googleOAuthAuthURL + "?" + q.Encode()
+		if strings.Contains(redirectURI, "/api/ai-router/oauth/callback") {
+			flowType = "web_callback"
+			instructions = "1) Ensure this Authorized Redirect URI is added in your Google Cloud OAuth Client: " + redirectURI + "  2) Open the login link; after granting consent, this dialog will auto-save."
+		} else {
+			flowType = "paste_callback"
+			instructions = "Sign in with Google and paste the redirected callback URL (?code=...) below."
+		}
+	}
+
+	tier := req.Tier
+	if tier < 1 || tier > 3 {
+		tier = 1
+	}
+	weight := req.Weight
+	if weight < 1 {
+		weight = 1
+	}
+	if weight > 100 {
+		weight = 100
+	}
+
+	now := time.Now().UTC()
+	fl := &aiRouterOAuthFlow{
+		FlowID:       genRouterID("oa"),
+		State:        state,
+		Provider:     prov,
+		Verifier:     verifier,
+		RedirectURI:  redirectURI,
+		ClientID:     clientID,
+		ClientSecret: strings.TrimSpace(req.ClientSecret),
+		AccountObjID: strings.TrimSpace(req.ID),
+		Label:        strings.TrimSpace(req.Label),
+		Email:        strings.TrimSpace(req.Email),
+		AccountID:    strings.TrimSpace(req.AccountID),
+		BaseURL:      strings.TrimRight(strings.TrimSpace(req.BaseURL), "/"),
+		DefaultModel: strings.TrimSpace(req.DefaultModel),
+		Models:       sanitizeStringList(req.Models),
+		Tier:         tier,
+		Weight:       weight,
+		Note:         strings.TrimSpace(req.Note),
+		CreatedAt:    now,
+		ExpiresAt:    now.Add(15 * time.Minute),
+	}
+
+	aiRouterOAuthMu.Lock()
+	sweepExpiredOAuthFlowsLocked(now)
+	aiRouterOAuthFlows[fl.FlowID] = fl
+	aiRouterOAuthMu.Unlock()
+
+	writeJSON(w, map[string]any{
+		"ok":           true,
+		"flowId":       fl.FlowID,
+		"provider":     prov,
+		"authUrl":      authURL,
+		"redirectUri":  redirectURI,
+		"flowType":     flowType,
+		"instructions": instructions,
+		"expiresInSec": 900,
+	})
+}
+
+func parseOAuthCodeInput(raw string) (code string, returnedState string, oauthErr string) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", "", ""
+	}
+	// 1. Full callback URL or query fragment (?code=...&state=...)
+	if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") || strings.Contains(s, "code=") || strings.Contains(s, "error=") {
+		parseTarget := s
+		if !strings.Contains(s, "://") {
+			parseTarget = "http://localhost/cb?" + strings.TrimPrefix(s, "?")
+		}
+		if u, err := url.Parse(parseTarget); err == nil {
+			q := u.Query()
+			if e := strings.TrimSpace(q.Get("error")); e != "" {
+				desc := strings.TrimSpace(q.Get("error_description"))
+				if desc != "" {
+					e += ": " + desc
+				}
+				return "", q.Get("state"), e
+			}
+			if c := strings.TrimSpace(q.Get("code")); c != "" {
+				// Handle Anthropic case if URL fragment/code carries #state
+				if idx := strings.IndexByte(c, '#'); idx > 0 {
+					return c[:idx], c[idx+1:], ""
+				}
+				return c, strings.TrimSpace(q.Get("state")), ""
+			}
+		}
+	}
+	// 2. Anthropic code#state paste
+	if idx := strings.IndexByte(s, '#'); idx > 0 {
+		return strings.TrimSpace(s[:idx]), strings.TrimSpace(s[idx+1:]), ""
+	}
+	return s, "", ""
+}
+
+func decodeJWTClaimsMap(jwtTok string) map[string]any {
+	parts := strings.Split(strings.TrimSpace(jwtTok), ".")
+	if len(parts) < 2 {
+		return nil
+	}
+	b, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil
+	}
+	var m map[string]any
+	if json.Unmarshal(b, &m) != nil {
+		return nil
+	}
+	return m
+}
+
+func completeOAuthFlowExchange(ctx context.Context, fl *aiRouterOAuthFlow, rawCode, returnedState string) (*AIRouterAccountPublic, error) {
+	if fl == nil {
+		return nil, fmt.Errorf("OAuth flow not found or expired")
+	}
+	if time.Now().UTC().After(fl.ExpiresAt) {
+		return nil, fmt.Errorf("OAuth login link expired; generate a new link")
+	}
+	if returnedState != "" && subtle.ConstantTimeCompare([]byte(returnedState), []byte(fl.State)) != 1 {
+		return nil, fmt.Errorf("OAuth state mismatch (please use the code/URL from your most recent login link)")
+	}
+	code := strings.TrimSpace(rawCode)
+	if code == "" {
+		return nil, fmt.Errorf("authorization code is empty")
+	}
+
+	var tokenURL string
+	var bodyReader io.Reader
+	var contentType string
+
+	switch fl.Provider {
+	case "claude":
+		tokenURL = claudeOAuthTokenURL
+		bodyMap := map[string]string{
+			"grant_type":    "authorization_code",
+			"code":          code,
+			"state":         fl.State,
+			"client_id":     fl.ClientID,
+			"redirect_uri":  fl.RedirectURI,
+			"code_verifier": fl.Verifier,
+		}
+		pb, _ := json.Marshal(bodyMap)
+		bodyReader = bytes.NewReader(pb)
+		contentType = "application/json"
+	case "codex":
+		tokenURL = codexOAuthTokenURL
+		form := url.Values{}
+		form.Set("grant_type", "authorization_code")
+		form.Set("code", code)
+		form.Set("client_id", fl.ClientID)
+		form.Set("redirect_uri", fl.RedirectURI)
+		form.Set("code_verifier", fl.Verifier)
+		bodyReader = strings.NewReader(form.Encode())
+		contentType = "application/x-www-form-urlencoded"
+	case "google":
+		tokenURL = googleOAuthTokenURL
+		form := url.Values{}
+		form.Set("grant_type", "authorization_code")
+		form.Set("code", code)
+		form.Set("client_id", fl.ClientID)
+		if fl.ClientSecret != "" {
+			form.Set("client_secret", fl.ClientSecret)
+		}
+		form.Set("redirect_uri", fl.RedirectURI)
+		form.Set("code_verifier", fl.Verifier)
+		bodyReader = strings.NewReader(form.Encode())
+		contentType = "application/x-www-form-urlencoded"
+	default:
+		return nil, fmt.Errorf("unsupported OAuth provider %q", fl.Provider)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, bodyReader)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("token exchange failed: %v", err)
+	}
+	defer resp.Body.Close()
+	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 65536))
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("token exchange HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rb)))
+	}
+
+	var tokResp struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+		IDToken      string `json:"id_token"`
+		ExpiresIn    int64  `json:"expires_in"`
+		Account      *struct {
+			EmailAddress string `json:"email_address"`
+		} `json:"account"`
+		Organization *struct {
+			Name string `json:"name"`
+		} `json:"organization"`
+	}
+	if err := json.Unmarshal(rb, &tokResp); err != nil || strings.TrimSpace(tokResp.AccessToken) == "" {
+		return nil, fmt.Errorf("token endpoint returned empty access_token")
+	}
+
+	email := fl.Email
+	accountID := fl.AccountID
+	if tokResp.Account != nil && strings.TrimSpace(tokResp.Account.EmailAddress) != "" {
+		email = strings.TrimSpace(tokResp.Account.EmailAddress)
+	}
+	if claims := decodeJWTClaimsMap(tokResp.IDToken); claims != nil {
+		if email == "" {
+			if e, ok := claims["email"].(string); ok {
+				email = strings.TrimSpace(e)
+			}
+		}
+		if accountID == "" {
+			if authClaim, ok := claims["https://api.openai.com/auth"].(map[string]any); ok {
+				if aid, ok := authClaim["chatgpt_account_id"].(string); ok {
+					accountID = strings.TrimSpace(aid)
+				}
+			}
+		}
+	}
+
+	expStr := ""
+	if tokResp.ExpiresIn > 0 {
+		expStr = time.Now().UTC().Add(time.Duration(tokResp.ExpiresIn) * time.Second).Format(time.RFC3339)
+	}
+
+	label := fl.Label
+	if label == "" {
+		prefix := "Claude"
+		switch fl.Provider {
+		case "codex":
+			prefix = "Codex"
+		case "google":
+			prefix = "Google Gemini"
+		}
+		if email != "" {
+			label = prefix + " (" + email + ")"
+		} else {
+			label = prefix + " OAuth"
+		}
+	}
+	defModel := fl.DefaultModel
+	if defModel == "" {
+		switch fl.Provider {
+		case "claude":
+			defModel = "claude-sonnet-4-6"
+		case "codex":
+			defModel = "gpt-5.3-codex"
+		case "google":
+			defModel = "gemini-2.5-pro"
+		}
+	}
+
+	now := time.Now().UTC()
+	aiRouterMu.Lock()
+	defer aiRouterMu.Unlock()
+
+	var saved AIRouterAccount
+	updated := false
+	if fl.AccountObjID != "" {
+		for i := range aiRouterCfg.Accounts {
+			if aiRouterCfg.Accounts[i].ID == fl.AccountObjID {
+				a := &aiRouterCfg.Accounts[i]
+				a.Label = label
+				a.Provider = fl.Provider
+				a.AuthMode = "oauth"
+				if email != "" {
+					a.Email = email
+				}
+				a.AccessToken = strings.TrimSpace(tokResp.AccessToken)
+				if strings.TrimSpace(tokResp.RefreshToken) != "" {
+					a.RefreshToken = strings.TrimSpace(tokResp.RefreshToken)
+				}
+				if expStr != "" {
+					a.TokenExpiresAt = expStr
+				}
+				if fl.ClientID != "" {
+					a.ClientID = fl.ClientID
+				}
+				if fl.ClientSecret != "" {
+					a.ClientSecret = fl.ClientSecret
+				}
+				if accountID != "" {
+					a.AccountID = accountID
+				}
+				a.CooldownUntil = ""
+				a.LastError = ""
+				a.ConsecutiveErrs = 0
+				a.Enabled = true
+				a.UpdatedAt = now
+				saved = *a
+				updated = true
+				break
+			}
+		}
+	}
+	if !updated {
+		saved = AIRouterAccount{
+			ID:             genRouterID("acc"),
+			Label:          label,
+			Provider:       fl.Provider,
+			AuthMode:       "oauth",
+			Email:          email,
+			Note:           fl.Note,
+			AccessToken:    strings.TrimSpace(tokResp.AccessToken),
+			RefreshToken:   strings.TrimSpace(tokResp.RefreshToken),
+			TokenExpiresAt: expStr,
+			ClientID:       fl.ClientID,
+			ClientSecret:   fl.ClientSecret,
+			AccountID:      accountID,
+			BaseURL:        fl.BaseURL,
+			DefaultModel:   defModel,
+			Models:         fl.Models,
+			Tier:           fl.Tier,
+			Weight:         fl.Weight,
+			Enabled:        true,
+			Source:         "oauth-login",
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		}
+		aiRouterCfg.Accounts = append(aiRouterCfg.Accounts, saved)
+	}
+	if err := saveAIRouterLocked(); err != nil {
+		return nil, fmt.Errorf("failed saving account: %v", err)
+	}
+	pub := saved.toPublic(now)
+	return &pub, nil
+}
+
+func handleAIRouterOAuthExchange(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		FlowID       string   `json:"flowId"`
+		Code         string   `json:"code"`
+		Label        string   `json:"label"`
+		Email        string   `json:"email"`
+		AccountID    string   `json:"accountId"`
+		BaseURL      string   `json:"baseUrl"`
+		DefaultModel string   `json:"defaultModel"`
+		Models       []string `json:"models"`
+		Tier         int      `json:"tier"`
+		Weight       int      `json:"weight"`
+		Note         string   `json:"note"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		httpErr(w, 400, "invalid JSON")
+		return
+	}
+	code, retState, oauthErr := parseOAuthCodeInput(req.Code)
+	if oauthErr != "" {
+		httpErr(w, 400, "OAuth provider returned error: "+oauthErr)
+		return
+	}
+	if code == "" {
+		httpErr(w, 400, "paste the authentication code or full callback URL")
+		return
+	}
+
+	aiRouterOAuthMu.Lock()
+	fl := aiRouterOAuthFlows[strings.TrimSpace(req.FlowID)]
+	if fl == nil {
+		aiRouterOAuthMu.Unlock()
+		httpErr(w, 404, "OAuth session expired or not found — click Generate Login Link again")
+		return
+	}
+	if fl.Done && fl.SavedAccount != nil {
+		pub := fl.SavedAccount
+		aiRouterOAuthMu.Unlock()
+		writeJSON(w, map[string]any{"ok": true, "account": pub})
+		return
+	}
+	if s := strings.TrimSpace(req.Label); s != "" {
+		fl.Label = s
+	}
+	if s := strings.TrimSpace(req.Email); s != "" {
+		fl.Email = s
+	}
+	if s := strings.TrimSpace(req.AccountID); s != "" {
+		fl.AccountID = s
+	}
+	if s := strings.TrimSpace(req.BaseURL); s != "" {
+		fl.BaseURL = strings.TrimRight(s, "/")
+	}
+	if s := strings.TrimSpace(req.DefaultModel); s != "" {
+		fl.DefaultModel = s
+	}
+	if len(req.Models) > 0 {
+		fl.Models = sanitizeStringList(req.Models)
+	}
+	if req.Tier >= 1 && req.Tier <= 3 {
+		fl.Tier = req.Tier
+	}
+	if req.Weight >= 1 && req.Weight <= 100 {
+		fl.Weight = req.Weight
+	}
+	if s := strings.TrimSpace(req.Note); s != "" {
+		fl.Note = s
+	}
+	flCopy := *fl
+	aiRouterOAuthMu.Unlock()
+
+	pub, err := completeOAuthFlowExchange(r.Context(), &flCopy, code, retState)
+	if err != nil {
+		httpErr(w, 400, err.Error())
+		return
+	}
+
+	aiRouterOAuthMu.Lock()
+	if cur := aiRouterOAuthFlows[flCopy.FlowID]; cur != nil {
+		cur.Done = true
+		cur.DoneError = ""
+		cur.SavedAccount = pub
+	}
+	aiRouterOAuthMu.Unlock()
+
+	writeJSON(w, map[string]any{"ok": true, "account": pub})
+}
+
+func handleAIRouterOAuthStatus(w http.ResponseWriter, r *http.Request) {
+	flowID := strings.TrimSpace(r.URL.Query().Get("flowId"))
+	aiRouterOAuthMu.Lock()
+	defer aiRouterOAuthMu.Unlock()
+	sweepExpiredOAuthFlowsLocked(time.Now().UTC())
+	fl := aiRouterOAuthFlows[flowID]
+	if fl == nil {
+		httpErr(w, 404, "OAuth flow expired or not found")
+		return
+	}
+	writeJSON(w, map[string]any{
+		"ok":      true,
+		"done":    fl.Done,
+		"error":   fl.DoneError,
+		"account": fl.SavedAccount,
+	})
+}
+
+func writeOAuthCallbackHTML(w http.ResponseWriter, title, msg string, ok bool) {
+	color := "#15803d"
+	if !ok {
+		color = "#b91c1c"
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%s</title>
+<style>body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
+.box{background:#1e293b;border:1px solid #334155;border-radius:14px;padding:28px 32px;max-width:460px;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,.4)}
+.pill{display:inline-block;padding:4px 12px;border-radius:999px;font-size:12px;font-weight:700;background:%s;color:#fff;margin-bottom:12px}
+p{color:#94a3b8;line-height:1.5}</style></head>
+<body><div class="box"><div class="pill">%s</div><h2 style="margin:4px 0 10px">%s</h2><p>%s</p><p style="font-size:12px">You can close this tab and return to Server Console.</p></div></body></html>`,
+		html.EscapeString(title), color, map[bool]string{true: "CONNECTED", false: "ERROR"}[ok], html.EscapeString(title), html.EscapeString(msg))
+}
+
+func handleAIRouterOAuthCallback(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	state := strings.TrimSpace(q.Get("state"))
+	code := strings.TrimSpace(q.Get("code"))
+	oauthErr := strings.TrimSpace(q.Get("error"))
+	if desc := strings.TrimSpace(q.Get("error_description")); oauthErr != "" && desc != "" {
+		oauthErr += ": " + desc
+	}
+
+	if state == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		writeOAuthCallbackHTML(w, "Missing OAuth State", "No state parameter present in callback URL.", false)
+		return
+	}
+
+	now := time.Now().UTC()
+	aiRouterOAuthMu.Lock()
+	sweepExpiredOAuthFlowsLocked(now)
+	var fl *aiRouterOAuthFlow
+	for _, item := range aiRouterOAuthFlows {
+		if subtle.ConstantTimeCompare([]byte(item.State), []byte(state)) == 1 {
+			fl = item
+			break
+		}
+	}
+	if fl == nil {
+		aiRouterOAuthMu.Unlock()
+		w.WriteHeader(http.StatusNotFound)
+		writeOAuthCallbackHTML(w, "OAuth Session Expired", "This login link expired or does not match an active request. Generate a new link from AI Router.", false)
+		return
+	}
+	if fl.Done {
+		saved := fl.SavedAccount
+		errTxt := fl.DoneError
+		aiRouterOAuthMu.Unlock()
+		if errTxt != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			writeOAuthCallbackHTML(w, "OAuth Connection Failed", errTxt, false)
+			return
+		}
+		name := "Account"
+		if saved != nil {
+			name = saved.Label
+		}
+		writeOAuthCallbackHTML(w, "AI Account Connected", name+" is saved to your AI Router pool.", true)
+		return
+	}
+	if oauthErr != "" {
+		fl.Done = true
+		fl.DoneError = oauthErr
+		aiRouterOAuthMu.Unlock()
+		w.WriteHeader(http.StatusBadRequest)
+		writeOAuthCallbackHTML(w, "OAuth Declined", oauthErr, false)
+		return
+	}
+	flCopy := *fl
+	aiRouterOAuthMu.Unlock()
+
+	pub, err := completeOAuthFlowExchange(r.Context(), &flCopy, code, state)
+	aiRouterOAuthMu.Lock()
+	if cur := aiRouterOAuthFlows[flCopy.FlowID]; cur != nil {
+		cur.Done = true
+		if err != nil {
+			cur.DoneError = err.Error()
+		} else {
+			cur.DoneError = ""
+			cur.SavedAccount = pub
+		}
+	}
+	aiRouterOAuthMu.Unlock()
+
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		writeOAuthCallbackHTML(w, "Token Exchange Failed", err.Error(), false)
+		return
+	}
+	writeOAuthCallbackHTML(w, "AI Account Connected", pub.Label+" is now active in your AI Router pool.", true)
 }
