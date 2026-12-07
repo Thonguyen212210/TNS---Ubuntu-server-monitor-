@@ -24,24 +24,41 @@ import (
 //go:embed web
 var webFS embed.FS
 
-const appVersion = "1.2.0"
+const appVersion = "1.3.10"
 
 var (
-	flagAddr     = flag.String("addr", ":1611", "listen address")
-	flagData     = flag.String("data", "", "data directory (default /var/lib/tns as root, ~/.tns otherwise)")
-	flagTLS      = flag.Bool("tls", false, "serve HTTPS with an auto-generated self-signed certificate")
-	flagDemo     = flag.Bool("demo", false, "demo mode: synthetic data for subsystems not available on this machine")
-	flagNoGeo    = flag.Bool("nogeo", false, "disable online IP geolocation (ip-api.com)")
+	flagAddr      = flag.String("addr", ":1611", "listen address")
+	flagData      = flag.String("data", "", "data directory (default /var/lib/tns as root, ~/.tns otherwise)")
+	flagTLS       = flag.Bool("tls", false, "serve HTTPS with an auto-generated self-signed certificate")
+	flagDemo      = flag.Bool("demo", false, "demo mode: synthetic data for subsystems not available on this machine")
+	flagNoGeo     = flag.Bool("nogeo", false, "disable online IP geolocation (ip-api.com)")
 	flagResetPw   = flag.Bool("reset-password", false, "clear the admin password; it can be set again on next visit")
 	flagAgentKey  = flag.String("agent-key", "", "shared cluster secret for hub-to-agent peer requests")
 	flagAllowHost = flag.String("allow-host", "", "only allow requests matching this domain (blocks direct IP access)")
 	flagAutocert  = flag.Bool("autocert", false, "obtain and auto-renew a Let's Encrypt TLS certificate on :443/:80 for -allow-host")
+	flagPushAI    = flag.String("push-ai", "", "push local Claude CLI project/token usage snapshot to hub URL and exit")
+	flagAIDaemon  = flag.String("ai-daemon", "", "run background Mac AI project/token sync agent connected to hub URL")
+	flagPushKey   = flag.String("push-key", "", "scoped X-TNS-Ingest-Key used with -push-ai/-ai-daemon (or TNS_INGEST_KEY)")
 )
 
 var dataDir string
 
 func main() {
 	flag.Parse()
+	if *flagPushAI != "" {
+		k := resolveIngestKey(*flagPushKey)
+		if err := runAIPushCLI(*flagPushAI, k); err != nil {
+			log.Fatalf("ai sync failed: %v", err)
+		}
+		return
+	}
+	if *flagAIDaemon != "" {
+		k := resolveIngestKey(*flagPushKey)
+		if err := runAIDaemonCLI(*flagAIDaemon, k); err != nil {
+			log.Fatalf("ai daemon failed: %v", err)
+		}
+		return
+	}
 	dataDir = *flagData
 	if dataDir == "" {
 		if os.Geteuid() == 0 {
@@ -73,7 +90,10 @@ func main() {
 	startCollector()
 	startLogins()
 	loadNodes()
+	loadRoutes()
 	initAzure()
+	initServerMeta()
+	startAIUsageCollector()
 	if *flagDemo {
 		initDemo()
 	}
@@ -116,6 +136,13 @@ func main() {
 	mux.HandleFunc("POST /api/azure/vm/action", auth(handleAzureVMAction))
 	mux.HandleFunc("POST /api/azure/gateway", auth(handleAzureGateway))
 
+	// built-in domain reverse proxy router (always handled by hub)
+	mux.HandleFunc("GET /api/routes", auth(handleRoutesList))
+	mux.HandleFunc("POST /api/routes", auth(handleRouteUpsert))
+	mux.HandleFunc("POST /api/routes/toggle", auth(handleRouteToggle))
+	mux.HandleFunc("POST /api/routes/delete", auth(handleRouteDelete))
+	mux.HandleFunc("POST /api/routes/test", auth(handleRouteTest))
+
 	// system (node-aware)
 	mux.HandleFunc("GET /api/sys/info", auth(nodeProxy(handleSysInfo)))
 	mux.HandleFunc("GET /api/sys/stats", auth(nodeProxy(handleSysStats)))
@@ -141,6 +168,16 @@ func main() {
 	mux.HandleFunc("GET /api/sites/file", auth(nodeProxy(handleSiteFile)))
 	mux.HandleFunc("POST /api/sites/action", auth(nodeProxy(handleSiteAction)))
 
+	// AI CLIs quota & cost tracking (node-aware; ingest/sync-signal accept scoped X-TNS-Ingest-Key)
+	mux.HandleFunc("GET /api/ai/usage", auth(nodeProxy(handleAIUsage)))
+	mux.HandleFunc("POST /api/ai/billing", auth(nodeProxy(handleAIBillingSave)))
+	mux.HandleFunc("POST /api/ai/ingest", handleAIIngest)
+	mux.HandleFunc("GET /api/ai/macs", auth(nodeProxy(handleAIMacsStatus)))
+	mux.HandleFunc("POST /api/ai/sync-macs", auth(nodeProxy(handleAISyncMacs)))
+	mux.HandleFunc("GET /api/ai/sync-signal", handleAISyncSignal)
+	mux.HandleFunc("GET /api/ai/mac-install.sh", handleAIMacInstallScript)
+	mux.HandleFunc("GET /api/ai/mac-binary", handleAIMacBinary)
+
 	// files (node-aware)
 	mux.HandleFunc("GET /api/files/list", auth(nodeProxy(handleFilesList)))
 	mux.HandleFunc("GET /api/files/raw", auth(nodeProxy(handleFilesRaw)))
@@ -153,7 +190,7 @@ func main() {
 	mux.HandleFunc("GET /ws/term", auth(handleTerminal))
 
 	allowHost := strings.ToLower(strings.TrimSpace(*flagAllowHost))
-	handler := hostGuard(allowHost, securityHeaders(mux))
+	handler := routeDispatch(allowHost, hostGuard(allowHost, securityHeaders(mux)))
 
 	srv := &http.Server{
 		Addr:              *flagAddr,
@@ -179,26 +216,32 @@ func main() {
 		certDir := filepath.Join(dataDir, "autocert")
 		_ = os.MkdirAll(certDir, 0o700)
 		m := &autocert.Manager{
-			Prompt:     autocert.AcceptTOS,
-			Cache:      autocert.DirCache(certDir),
-			HostPolicy: autocert.HostWhitelist(allowHost),
+			Prompt: autocert.AcceptTOS,
+			Cache:  autocert.DirCache(certDir),
+			HostPolicy: func(ctx context.Context, host string) error {
+				if isManagedHost(allowHost, host) {
+					return nil
+				}
+				return fmt.Errorf("acme/autocert: host %q not configured", host)
+			},
 		}
-		// HTTP :80 serves ACME HTTP-01 challenges and redirects ONLY the allowed domain to HTTPS;
+		// HTTP :80 serves ACME HTTP-01 challenges and redirects ONLY managed domains to HTTPS;
 		// direct IP requests on :80 are rejected with 403.
 		httpSrv := &http.Server{
 			Addr:              ":80",
 			ReadHeaderTimeout: 10 * time.Second,
 			Handler: m.HTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if !hostAllowed(allowHost, r) {
-					http.Error(w, "Direct IP access is disabled. Please use "+allowHost, http.StatusForbidden)
+				reqHost := requestHostOnly(r.Host)
+				if !isManagedHost(allowHost, reqHost) {
+					http.Error(w, "Direct IP access is disabled.", http.StatusForbidden)
 					return
 				}
-				target := "https://" + allowHost + r.URL.RequestURI()
+				target := "https://" + reqHost + r.URL.RequestURI()
 				http.Redirect(w, r, target, http.StatusMovedPermanently)
 			})),
 		}
 		go func() {
-			log.Printf("ACME HTTP-01 & HTTPS redirect server listening on :80 (domain-only: %s)", allowHost)
+			log.Printf("ACME HTTP-01 & HTTPS redirect server listening on :80 (console: %s + dynamic routes)", allowHost)
 			if herr := httpSrv.ListenAndServe(); herr != nil {
 				log.Printf("http :80 server error: %v", herr)
 			}
@@ -207,7 +250,7 @@ func main() {
 		tlsCfg.MinVersion = tls.VersionTLS12
 		origGetCert := tlsCfg.GetCertificate
 		tlsCfg.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			if !strings.EqualFold(strings.TrimSpace(hello.ServerName), allowHost) {
+			if !isManagedHost(allowHost, hello.ServerName) {
 				return nil, fmt.Errorf("tls: direct IP / unknown SNI %q blocked", hello.ServerName)
 			}
 			return origGetCert(hello)
@@ -227,11 +270,8 @@ func main() {
 			srv.TLSConfig = &tls.Config{
 				MinVersion: tls.VersionTLS12,
 				GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-					if hello.ServerName != "" && !strings.EqualFold(hello.ServerName, allowHost) {
+					if !isManagedHost(allowHost, hello.ServerName) {
 						return nil, fmt.Errorf("tls: host %q blocked", hello.ServerName)
-					}
-					if hello.ServerName == "" {
-						return nil, fmt.Errorf("tls: direct IP access blocked")
 					}
 					return &loaded, nil
 				},

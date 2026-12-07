@@ -110,10 +110,20 @@ pages.azure = {
       bindGatewayEvents(el);
     };
 
-    const renderGatewayHTML = gw => `
+    const renderGatewayHTML = gw => {
+      const firstPeer = gw.peerChecks && gw.peerChecks[0];
+      const defHost = (firstPeer && firstPeer.ip) || gw.privateIp || '10.0.0.4';
+      const defPort = firstPeer ? '1611' : '443';
+      const qProbes = firstPeer
+        ? `<button class="btn sm" type="button" data-qprobe="${esc(firstPeer.ip)}:22">${esc(firstPeer.name)} SSH :22</button>
+           <button class="btn sm" type="button" data-qprobe="${esc(firstPeer.ip)}:1611">${esc(firstPeer.name)} Agent :1611</button>`
+        : `<button class="btn sm" type="button" data-qprobe="${esc(gw.privateIp || '10.0.0.4')}:443">HTTPS :443</button>
+           <button class="btn sm" type="button" data-qprobe="${esc(gw.privateIp || '10.0.0.4')}:22">SSH :22</button>
+           <button class="btn sm" type="button" data-qprobe="1.1.1.1:443">Cloudflare 1.1.1.1</button>`;
+      return `
       <div class="grid g2 mt">
         <div class="card">
-          <div class="card-h"><span class="card-t">VM1 NAT Gateway &amp; Linux Routing</span><span class="sp"></span>
+          <div class="card-h"><span class="card-t">Gateway &amp; Linux Routing</span><span class="sp"></span>
             <label class="row" style="gap:8px;cursor:pointer"><span class="card-sub">IP Forwarding (kernel)</span>
               <label class="switch"><input type="checkbox" id="gwFwdToggle" ${gw.ipForward ? 'checked' : ''}><i></i></label></label></div>
           <dl class="kv">
@@ -131,21 +141,21 @@ pages.azure = {
             </tbody></table></div>` : ''}
         </div>
         <div class="card">
-          <div class="card-h"><span class="card-t">Connectivity Check from VM1 (Ping &amp; TCP Probe)</span></div>
+          <div class="card-h"><span class="card-t">Connectivity Check (Ping &amp; TCP Probe)</span></div>
           <form class="form" id="gwProbeForm">
             <div class="grid g2" style="gap:10px">
-              <label class="field"><span>Target IP in VNet</span><input name="host" class="mono" value="${esc((gw.peerChecks && gw.peerChecks[0] && gw.peerChecks[0].ip) || '10.0.1.4')}" required></label>
-              <label class="field"><span>TCP Port (optional)</span><input name="port" type="number" class="mono" value="1611" min="1" max="65535"></label>
+              <label class="field"><span>Target IP</span><input name="host" class="mono" value="${esc(defHost)}" required></label>
+              <label class="field"><span>TCP Port (optional)</span><input name="port" type="number" class="mono" value="${defPort}" min="1" max="65535"></label>
             </div>
             <div class="row">
               <button class="btn primary sm" type="submit">${ico('plug', 'sm')}Run Probe</button>
-              <button class="btn sm" type="button" data-qprobe="10.0.1.4:22">VM2 SSH :22</button>
-              <button class="btn sm" type="button" data-qprobe="10.0.1.4:1611">VM2 Agent :1611</button>
+              ${qProbes}
             </div>
           </form>
           <pre class="probe-out hidden" id="gwProbeOut"></pre>
         </div>
       </div>`;
+    };
 
     const bindGatewayEvents = el => {
       const tog = $('#gwFwdToggle', el);
@@ -158,7 +168,7 @@ pages.azure = {
       const runProbe = async (host, port) => {
         const out = $('#gwProbeOut', el);
         out.classList.remove('hidden');
-        out.textContent = `Probing ${host}${port ? ':' + port : ''} from VM1…`;
+        out.textContent = `Probing ${host}${port ? ':' + port : ''} from ${S.host || 'server'}…`;
         try {
           const r = await api('/api/azure/gateway', { body: { op: 'probe', host, port: +port || 0 } });
           const lines = [];

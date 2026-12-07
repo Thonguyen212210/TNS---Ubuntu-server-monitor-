@@ -382,6 +382,14 @@ func probePeer(peer NodeConfig) NodeStatus {
 func handleNodesList(w http.ResponseWriter, r *http.Request) {
 	hostname, _ := os.Hostname()
 	priv, ts := localPrivateAndTailscaleIP()
+	meta := getServerMeta()
+	if priv == meta.PublicIP {
+		// Standalone VPS with public IP directly on eth0 has no separate RFC1918 private NIC IP.
+		priv = ""
+	}
+	if ts == "" {
+		ts = meta.TailscaleIP
+	}
 	metMu.RLock()
 	snap := current
 	metMu.RUnlock()
@@ -392,14 +400,19 @@ func handleNodesList(w http.ResponseWriter, r *http.Request) {
 		osLabel = strings.TrimSpace(hi.Platform + " " + hi.PlatformVersion)
 		archLabel = hi.KernelArch
 	}
+	role := "Hub / Gateway"
+	if meta.Provider != "azure" && len(getAllPeers()) == 0 {
+		role = meta.ProviderName
+	}
 	localNode := NodeStatus{
 		ID:          "local",
 		Name:        hostname,
 		Local:       true,
 		Online:      true,
 		PrivateIP:   priv,
+		PublicIP:    meta.PublicIP,
 		TailscaleIP: ts,
-		Role:        "Hub / Gateway",
+		Role:        role,
 		AzureVMName: hostname,
 		Arch:        archLabel,
 		OS:          osLabel,

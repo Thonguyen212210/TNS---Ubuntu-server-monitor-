@@ -280,9 +280,35 @@ func handleSysInfo(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	meta := getServerMeta()
 	out := map[string]any{
 		"hostname": "", "os": runtime.GOOS, "arch": runtime.GOARCH, "cpuModel": model,
 		"cores": physical, "threads": logical, "ips": ips,
+		"provider": meta.Provider, "providerName": meta.ProviderName,
+	}
+	if meta.Location != "" {
+		out["location"] = meta.Location
+	}
+	if meta.PublicIP != "" {
+		out["publicIp"] = meta.PublicIP
+	}
+	if meta.IPv6 != "" {
+		out["ipv6"] = meta.IPv6
+	}
+	if meta.PTR != "" {
+		out["ptr"] = meta.PTR
+	}
+	if meta.ASN != "" {
+		out["asn"] = meta.ASN
+	}
+	if meta.ISP != "" {
+		out["isp"] = meta.ISP
+	}
+	if meta.ConsoleHost != "" {
+		out["consoleHost"] = meta.ConsoleHost
+	}
+	if meta.TailscaleIP != "" {
+		out["tailscaleIp"] = meta.TailscaleIP
 	}
 	if hi != nil {
 		out["hostname"] = hi.Hostname
@@ -290,6 +316,11 @@ func handleSysInfo(w http.ResponseWriter, r *http.Request) {
 		out["platformVersion"] = hi.PlatformVersion
 		out["kernel"] = hi.KernelVersion
 		out["virtualization"] = hi.VirtualizationSystem
+		if out["virtualization"] == "" {
+			if dmi := strings.ToLower(readDMIHint()); strings.Contains(dmi, "qemu") || strings.Contains(dmi, "kvm") {
+				out["virtualization"] = "kvm"
+			}
+		}
 		out["bootTime"] = hi.BootTime
 	}
 	if md := getIMDSCached(); md != nil {

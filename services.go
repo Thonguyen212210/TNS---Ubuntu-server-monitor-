@@ -223,17 +223,43 @@ func sitePath(kind, name string) (string, error) {
 	return "", fmt.Errorf("invalid site kind")
 }
 
+// enabledSiteLinks maps each sites-available filename to its active path in sites-enabled,
+// handling prefixed symlinks (e.g. sites-enabled/yolth-yolth.site.conf -> ../sites-available/yolth.site.conf).
+func enabledSiteLinks(root string) map[string]string {
+	m := map[string]string{}
+	enDir := filepath.Join(root, "sites-enabled")
+	availDir := filepath.Join(root, "sites-available")
+	ents, err := os.ReadDir(enDir)
+	if err != nil {
+		return m
+	}
+	for _, e := range ents {
+		lp := filepath.Join(enDir, e.Name())
+		if tgt, err := os.Readlink(lp); err == nil {
+			if !filepath.IsAbs(tgt) {
+				tgt = filepath.Clean(filepath.Join(enDir, tgt))
+			}
+			if filepath.Clean(filepath.Dir(tgt)) == filepath.Clean(availDir) {
+				m[filepath.Base(tgt)] = lp
+				continue
+			}
+		}
+		m[e.Name()] = lp
+	}
+	return m
+}
+
 func listSites() []Site {
 	root := nginxRoot()
 	var sites []Site
+	links := enabledSiteLinks(root)
 	if ents, err := os.ReadDir(filepath.Join(root, "sites-available")); err == nil {
 		for _, e := range ents {
 			if e.IsDir() || strings.HasSuffix(e.Name(), "~") || strings.Contains(e.Name(), ".bak") {
 				continue
 			}
 			b, _ := os.ReadFile(filepath.Join(root, "sites-available", e.Name()))
-			_, err := os.Lstat(filepath.Join(root, "sites-enabled", e.Name()))
-			s := Site{Name: e.Name(), Kind: "sites", Enabled: err == nil}
+			s := Site{Name: e.Name(), Kind: "sites", Enabled: links[e.Name()] != ""}
 			s.Domains, s.Listen, s.Root, s.Proxy, s.SSL = parseSite(string(b))
 			sites = append(sites, s)
 		}
@@ -275,7 +301,7 @@ func handleSites(w http.ResponseWriter, r *http.Request) {
 	}
 	running, ver := nginxStatus()
 	writeJSON(w, map[string]any{"available": true, "running": running, "version": ver, "root": nginxRoot(),
-		"sites": listSites(), "demo": nginxDemo()})
+		"sites": listSites(), "certbot": hasCmd("certbot"), "demo": nginxDemo()})
 }
 
 func handleSiteFile(w http.ResponseWriter, r *http.Request) {
@@ -457,8 +483,7 @@ func handleSiteAction(w http.ResponseWriter, r *http.Request) {
 		}
 		enabled := q.Kind == "conf.d" && strings.HasSuffix(q.Name, ".conf")
 		if q.Kind == "sites" {
-			_, e := os.Lstat(filepath.Join(root, "sites-enabled", q.Name))
-			enabled = e == nil
+			enabled = enabledSiteLinks(root)[q.Name] != ""
 		}
 		if enabled {
 			if out, err := nginxTest(); err != nil {
@@ -474,13 +499,21 @@ func handleSiteAction(w http.ResponseWriter, r *http.Request) {
 	case "enable", "disable":
 		var undo func()
 		if q.Kind == "sites" {
-			link := filepath.Join(root, "sites-enabled", q.Name)
+			links := enabledSiteLinks(root)
+			link := links[q.Name]
 			if q.Op == "enable" {
-				_ = os.Symlink(filepath.Join("..", "sites-available", q.Name), link)
-				undo = func() { _ = os.Remove(link) }
-			} else {
+				if link == "" {
+					link = filepath.Join(root, "sites-enabled", q.Name)
+					_ = os.Symlink(filepath.Join("..", "sites-available", q.Name), link)
+					undo = func() { _ = os.Remove(link) }
+				}
+			} else if link != "" {
+				tgt, _ := os.Readlink(link)
+				if tgt == "" {
+					tgt = filepath.Join("..", "sites-available", q.Name)
+				}
 				_ = os.Remove(link)
-				undo = func() { _ = os.Symlink(filepath.Join("..", "sites-available", q.Name), link) }
+				undo = func() { _ = os.Symlink(tgt, link) }
 			}
 		} else {
 			var to string
@@ -503,10 +536,37 @@ func handleSiteAction(w http.ResponseWriter, r *http.Request) {
 		}
 		out, _ := nginxReload()
 		ok(out)
+	case "ssl":
+		if !hasCmd("certbot") {
+			fail(400, "certbot is not installed")
+			return
+		}
+		domains := strings.Fields(q.Domain)
+		if len(domains) == 0 {
+			fail(400, "no domain specified")
+			return
+		}
+		args := []string{"--nginx", "--non-interactive", "--agree-tos", "--register-unsafely-without-email", "--redirect"}
+		for _, dm := range domains {
+			if !reDomainHost.MatchString(strings.ToLower(dm)) {
+				fail(400, "invalid domain for SSL: "+dm)
+				return
+			}
+			args = append(args, "-d", strings.ToLower(dm))
+		}
+		out, err := runCmd(90*time.Second, "certbot", args...)
+		if err != nil {
+			fail(500, strings.TrimSpace(out+"\n"+err.Error()))
+			return
+		}
+		ok("Let's Encrypt SSL issued for " + strings.Join(domains, ", ") + "\n" + strings.TrimSpace(out))
+		return
 	case "delete":
 		backupFile(p)
 		if q.Kind == "sites" {
-			_ = os.Remove(filepath.Join(root, "sites-enabled", q.Name))
+			if link := enabledSiteLinks(root)[q.Name]; link != "" {
+				_ = os.Remove(link)
+			}
 		}
 		if err := os.Remove(p); err != nil {
 			fail(500, err.Error())

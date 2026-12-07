@@ -74,6 +74,14 @@ func initAzure() {
 	}()
 }
 
+// isAzureEnv returns true if IMDS confirmed this host is an Azure VM (non-blocking).
+func isAzureEnv() bool {
+	imdsMu.Lock()
+	ok := imdsCache != nil
+	imdsMu.Unlock()
+	return ok
+}
+
 func setLocalAzurePublicNet(ip, fqdn string) {
 	localNetMu.Lock()
 	localPubIP = ip
@@ -179,14 +187,17 @@ func getIMDSCached() *imdsMetadata {
 	return imdsCache
 }
 
-func getARMToken(ctx context.Context) (string, error) {
+func getARMToken(ctx context.Context, bypassCache bool) (string, error) {
 	tokMu.Lock()
 	defer tokMu.Unlock()
-	if tokVal != "" && time.Now().Before(tokExp.Add(-5*time.Minute)) {
+	if !bypassCache && tokVal != "" && time.Now().Before(tokExp.Add(-5*time.Minute)) {
 		return tokVal, nil
 	}
-	req, err := http.NewRequestWithContext(ctx, "GET",
-		"http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://management.azure.com/", nil)
+	u := "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://management.azure.com/"
+	if bypassCache {
+		u += "&bypass_cache=true"
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 	if err != nil {
 		return "", err
 	}
@@ -225,18 +236,14 @@ func getARMToken(ctx context.Context) (string, error) {
 	return tokVal, nil
 }
 
-func armDo(ctx context.Context, method, path string, body any) ([]byte, int, error) {
-	tok, err := getARMToken(ctx)
+func armDoOnce(ctx context.Context, method, path string, body []byte, bypassCache bool) ([]byte, int, error) {
+	tok, err := getARMToken(ctx, bypassCache)
 	if err != nil {
 		return nil, 0, err
 	}
 	var reader io.Reader
 	if body != nil {
-		b, err := json.Marshal(body)
-		if err != nil {
-			return nil, 0, err
-		}
-		reader = bytes.NewReader(b)
+		reader = bytes.NewReader(body)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, "https://management.azure.com"+path, reader)
 	if err != nil {
@@ -268,6 +275,24 @@ func armDo(ctx context.Context, method, path string, body any) ([]byte, int, err
 		return b, resp.StatusCode, fmt.Errorf("Azure API HTTP %d: %s", resp.StatusCode, firstLine(string(b)))
 	}
 	return b, resp.StatusCode, nil
+}
+
+func armDo(ctx context.Context, method, path string, body any) ([]byte, int, error) {
+	var rawBody []byte
+	if body != nil {
+		var err error
+		rawBody, err = json.Marshal(body)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	b, code, err := armDoOnce(ctx, method, path, rawBody, false)
+	// Azure IMDS caches MI tokens for 24h; if RBAC was updated after token issuance,
+	// force a fresh token with bypass_cache=true and retry once.
+	if err != nil && (code == http.StatusUnauthorized || code == http.StatusForbidden) {
+		return armDoOnce(ctx, method, path, rawBody, true)
+	}
+	return b, code, err
 }
 
 func azureBaseScope() (subID, rg, loc, vmName string, ok bool) {
@@ -392,7 +417,7 @@ func handleAzureOverview(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	// Verify token first
-	if _, err := getARMToken(ctx); err != nil {
+	if _, err := getARMToken(ctx, false); err != nil {
 		writeJSON(w, map[string]any{
 			"available":      false,
 			"subscriptionId": subID,

@@ -77,8 +77,8 @@ pages.tailscale = {
                 <input name="routes" class="mono" placeholder="10.0.0.0/24,10.0.1.0/24">
               </label>
               <div class="row" style="gap:6px;margin-top:-8px" id="tsRoutePresets">
-                <button type="button" class="btn sm" data-r="10.0.0.0/24,10.0.1.0/24">2 TNS-Lab Subnets</button>
-                <button type="button" class="btn sm" data-r="10.0.0.0/16">Full VNet /16</button>
+                ${S.azure ? `<button type="button" class="btn sm" data-r="10.0.0.0/24,10.0.1.0/24">2 TNS-Lab Subnets</button>
+                <button type="button" class="btn sm" data-r="10.0.0.0/16">Full VNet /16</button>` : ''}
                 <button type="button" class="btn sm" data-r="">Clear routes</button>
               </div>
               <label class="field">
@@ -87,7 +87,7 @@ pages.tailscale = {
               </label>
               <div class="grid" style="gap:10px">
                 <label class="row" style="justify-content:space-between;cursor:pointer">
-                  <span><b>Advertise Exit Node</b><div class="dim" style="font-size:12px">Route other devices' internet traffic through this VM</div></span>
+                  <span><b>Advertise Exit Node</b><div class="dim" style="font-size:12px">Route other devices' internet traffic through this server</div></span>
                   <label class="switch"><input type="checkbox" name="advExit"><i></i></label>
                 </label>
                 <label class="row" style="justify-content:space-between;cursor:pointer">

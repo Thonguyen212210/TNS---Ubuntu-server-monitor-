@@ -42,7 +42,7 @@ const levelColor = p => p >= 90 ? 'var(--bad)' : p >= 70 ? 'var(--warn)' : 'var(
 
 // ================= api =================
 function isHubOnlyPath(path) {
-  return path.startsWith('/api/auth') || path.startsWith('/api/nodes') || path.startsWith('/api/azure');
+  return path.startsWith('/api/auth') || path.startsWith('/api/nodes') || path.startsWith('/api/azure') || path.startsWith('/api/routes');
 }
 async function api(path, opts = {}) {
   const o = { method: opts.method || (opts.body !== undefined ? 'POST' : 'GET'), headers: { 'X-TNS': '1' } };
@@ -389,20 +389,108 @@ class WorldMap {
 
 // ================= app state / router =================
 const S = {
-  host: '', demo: false, info: null, stats: null, statListeners: new Set(),
+  host: '', demo: false, azure: false, provider: 'server', providerName: 'Linux Server',
+  brandTitle: 'TNS', brandSub: 'Server Console', location: '', spec: '', consoleHost: '',
+  tailscale: false, docker: false, nginx: false, ai: false,
+  info: null, stats: null, statListeners: new Set(),
   node: (() => { try { return localStorage.getItem('tns.node') || 'local'; } catch (e) { return 'local'; } })(),
   nodes: [],
   currentNode() { return this.nodes.find(n => n.id === this.node) || this.nodes[0] || { id: 'local', name: this.host, local: true, online: true }; },
 };
 const pages = {};
-const NAV = [
-  ['Azure Cloud', [['azure', 'cloud', 'Infrastructure & Network'], ['tailscale', 'tailscale', 'Tailscale VPN']]],
-  ['Monitoring', [['dashboard', 'dash', 'Overview'], ['security', 'globe', 'Logins & IPs']]],
-  ['Security', [['firewall', 'shield', 'OS Firewall']]],
-  ['Server Resources', [['apps', 'box', 'Apps & Services'], ['files', 'folder', 'Files'], ['terminal', 'term', 'Terminal']]],
-  ['Administration', [['settings', 'gear', 'Settings']]],
-];
-const NAV_FLAT = NAV.flatMap(g => g[1]);
+
+function brandSVG(provider, large = false) {
+  const cls = 'brand-svg' + (large ? ' lg' : '');
+  if (provider === 'azure') {
+    const p = large ? 'azA' : 'azT';
+    return `<svg class="${cls}" viewBox="0 0 96 96" aria-hidden="true">
+      <defs>
+        <linearGradient id="${p}1" x1="40" y1="10" x2="18" y2="86" gradientUnits="userSpaceOnUse"><stop stop-color="#1E88E5"/><stop offset="1" stop-color="#0078D4"/></linearGradient>
+        <linearGradient id="${p}2" x1="47" y1="10" x2="72" y2="85" gradientUnits="userSpaceOnUse"><stop stop-color="#50E6FF"/><stop offset="1" stop-color="#2892DF"/></linearGradient>
+      </defs>
+      <path fill="url(#${p}1)" d="M33.3 6.5h26.1L32.3 86.7a4.1 4.1 0 01-3.9 2.8H8.1a4.1 4.1 0 01-3.9-5.5L29.4 9.3a4.1 4.1 0 013.9-2.8z"/>
+      <path fill="#0078D4" d="M71.2 60.3H29.9a1.9 1.9 0 00-1.3 3.3l26.5 24.8a4.2 4.2 0 002.9 1.1h23.4z"/>
+      <path fill="url(#${p}2)" d="M66.6 9.3a4.1 4.1 0 00-3.9-2.8H33.6a4.1 4.1 0 013.9 2.8l25.2 74.7a4.1 4.1 0 01-3.9 5.5h29.1a4.1 4.1 0 003.9-5.5z"/>
+    </svg>`;
+  }
+  const h = large ? 34 : 24;
+  const nh = large ? 26 : 19;
+  const ubArm = `<circle fill="#f47421" cx="19.4" cy="50" r="8.4376"/><path stroke="#f47421" stroke-width="3.2378" d="M67,50H77"/><circle fill="#ffffff" cx="19.4" cy="50" r="6.00745"/>`;
+  const ub = `<svg style="width:${h}px;height:${h}px;flex:none" viewBox="0 0 100 100" aria-label="Ubuntu">
+    <circle fill="#f47421" cy="50" cx="50" r="45"/>
+    <circle fill="none" stroke="#ffffff" stroke-width="8.55" cx="50" cy="50" r="21.825"/>
+    <g>${ubArm}</g>
+    <g transform="rotate(120,50,50)">${ubArm}</g>
+    <g transform="rotate(240,50,50)">${ubArm}</g>
+  </svg>`;
+  const nv = `<svg style="width:auto;height:${nh}px;flex:none" viewBox="0 0 164 30" aria-label="NVIDIA">
+    <g style="fill-rule:evenodd;clip-rule:evenodd;stroke-linejoin:round;stroke-miterlimit:2;">
+      <path d="M160.352,24.069L160.352,23.62L160.64,23.62C160.797,23.62 161.011,23.632 161.011,23.824C161.011,24.032 160.901,24.069 160.715,24.069L160.352,24.069M160.352,24.384L160.544,24.384L160.991,25.168L161.481,25.168L160.987,24.352C161.242,24.333 161.452,24.212 161.452,23.868C161.452,23.441 161.157,23.303 160.659,23.303L159.938,23.303L159.938,25.168L160.352,25.168L160.352,24.384M162.45,24.238C162.45,23.143 161.599,22.508 160.65,22.508C159.695,22.508 158.845,23.143 158.845,24.238C158.845,25.333 159.695,25.971 160.65,25.971C161.598,25.971 162.45,25.333 162.45,24.238M161.93,24.238C161.93,25.036 161.343,25.572 160.65,25.572L160.65,25.566C159.937,25.572 159.361,25.036 159.361,24.238C159.361,23.441 159.938,22.907 160.65,22.907C161.344,22.907 161.93,23.441 161.93,24.238" fill="currentColor"/>
+      <path d="M96.374,5.707L96.376,25.367L101.928,25.367L101.928,5.707L96.374,5.707ZM52.697,5.681L52.697,25.367L58.3,25.367L58.3,10.086L62.67,10.1C64.107,10.1 65.1,10.445 65.793,11.184C66.672,12.12 67.03,13.628 67.03,16.389L67.03,25.367L72.457,25.367L72.457,14.49C72.457,6.727 67.509,5.68 62.668,5.68L52.698,5.68L52.697,5.681ZM105.314,5.708L105.314,25.367L114.32,25.367C119.118,25.367 120.684,24.569 122.377,22.78C123.575,21.524 124.348,18.766 124.348,15.753C124.348,12.99 123.693,10.525 122.551,8.99C120.494,6.245 117.531,5.708 113.106,5.708L105.314,5.708ZM110.822,9.988L113.209,9.988C116.672,9.988 118.912,11.544 118.912,15.579C118.912,19.616 116.672,21.171 113.209,21.171L110.822,21.171L110.822,9.988ZM88.369,5.708L83.735,21.288L79.295,5.709L73.302,5.708L79.642,25.367L87.645,25.367L94.036,5.708L88.369,5.708ZM126.932,25.367L132.485,25.367L132.485,5.709L126.93,5.708L126.932,25.367ZM142.496,5.715L134.743,25.36L140.218,25.36L141.445,21.888L150.62,21.888L151.781,25.36L157.725,25.36L149.913,5.714L142.496,5.715ZM146.1,9.3L149.464,18.504L142.631,18.504L146.101,9.3L146.1,9.3Z" fill="currentColor"/>
+      <path d="M16.889,8.985L16.889,6.28C17.151,6.26 17.417,6.247 17.687,6.238C25.087,6.006 29.942,12.597 29.942,12.597C29.942,12.597 24.698,19.879 19.076,19.879C18.333,19.882 17.594,19.764 16.889,19.529L16.889,11.325C19.769,11.673 20.349,12.945 22.081,15.833L25.933,12.585C25.933,12.585 23.121,8.897 18.381,8.897C17.866,8.897 17.373,8.933 16.889,8.985ZM16.889,0.047L16.889,4.09C17.154,4.069 17.42,4.052 17.687,4.042C27.977,3.696 34.682,12.482 34.682,12.482C34.682,12.482 26.982,21.846 18.959,21.846C18.224,21.846 17.535,21.778 16.889,21.663L16.889,24.161C17.442,24.231 18.015,24.273 18.613,24.273C26.078,24.273 31.477,20.461 36.705,15.948C37.572,16.642 41.121,18.331 41.85,19.071C36.879,23.231 25.295,26.586 18.727,26.586C18.113,26.584 17.5,26.552 16.889,26.49L16.889,30L45.264,30L45.264,0.047L16.889,0.047ZM16.889,19.529L16.889,21.662C9.984,20.432 8.067,13.254 8.067,13.254C8.067,13.254 11.383,9.58 16.889,8.985L16.889,11.325L16.878,11.324C13.988,10.977 11.731,13.677 11.731,13.677C11.731,13.677 12.996,18.221 16.889,19.529ZM4.625,12.943C4.625,12.943 8.717,6.903 16.889,6.28L16.889,4.088C7.838,4.815 0,12.48 0,12.48C0,12.48 4.439,25.313 16.889,26.488L16.889,24.16C7.753,23.011 4.625,12.943 4.625,12.943Z" fill="#76b900"/>
+    </g>
+  </svg>`;
+  return `<span class="brand-dual">${ub}<span class="brand-sep"></span>${nv}</span>`;
+}
+
+function applyBranding(st) {
+  const provider = st.azure ? 'azure' : (st.provider || 'server');
+  const title = st.azure ? (st.brandTitle || 'Azure') : 'Ubuntu Server';
+  const sub = st.azure ? (st.brandSub || 'Cloud Console') : '';
+  document.documentElement.dataset.provider = provider;
+  const metaTheme = $('#metaTheme');
+  if (metaTheme) metaTheme.content = st.azure ? '#0f243e' : '#14171f';
+  const fav = $('#favicon');
+  if (fav) {
+    fav.href = st.azure
+      ? ('data:image/svg+xml,' + encodeURIComponent(brandSVG('azure', true).replace('class="brand-svg lg"', 'xmlns="http://www.w3.org/2000/svg"')))
+      : 'ubuntu.svg';
+  }
+  if ($('#authLogo')) $('#authLogo').innerHTML = brandSVG(provider, true);
+  if ($('#tbLogo')) $('#tbLogo').innerHTML = brandSVG(provider, false);
+  if ($('#authBrandT')) $('#authBrandT').textContent = st.azure ? (st.providerName || 'Microsoft Azure') : 'Ubuntu Server';
+  if ($('#authBrandS')) {
+    const bits = st.azure ? [st.spec, st.location].filter(Boolean) : [st.providerName, st.spec, st.location].filter(Boolean);
+    $('#authBrandS').textContent = bits.length ? bits.join(' · ') : sub;
+  }
+  if ($('#tbBrandT')) $('#tbBrandT').classList.toggle('hidden', !st.azure);
+  if ($('#tbBrandSub')) $('#tbBrandSub').classList.toggle('hidden', !st.azure);
+  if (st.azure) {
+    if ($('#tbBrandT')) $('#tbBrandT').textContent = title;
+    if ($('#tbBrandSub')) $('#tbBrandSub').textContent = sub;
+  }
+  const homeHash = S.azure ? '#/azure' : '#/dashboard';
+  if ($('#tbBrand')) $('#tbBrand').href = homeHash;
+  if ($('#crumbRoot')) {
+    $('#crumbRoot').textContent = st.azure ? title : 'Ubuntu · NVIDIA';
+    $('#crumbRoot').href = homeHash;
+  }
+  document.title = `${title} · ${S.host}`;
+}
+
+function getNav() {
+  if (S.azure) {
+    const mon = [['dashboard', 'dash', 'Overview'], ['security', 'globe', 'Logins & IPs']];
+    if (S.ai) mon.push(['ai', 'ai', 'AI Quota & Cost']);
+    return [
+      ['Azure Cloud', [['azure', 'cloud', 'Infrastructure & Network'], ['tailscale', 'tailscale', 'Tailscale VPN']]],
+      ['Monitoring', mon],
+      ['Security', [['firewall', 'shield', 'OS Firewall']]],
+      ['Server Resources', [['apps', 'box', 'Apps & Services'], ['files', 'folder', 'Files'], ['terminal', 'term', 'Terminal']]],
+      ['Administration', [['settings', 'gear', 'Settings']]],
+    ];
+  }
+  const mon = [['dashboard', 'dash', 'Overview'], ['security', 'globe', 'Logins & IPs']];
+  if (S.ai) mon.push(['ai', 'ai', 'AI Quota & Cost']);
+  const secNet = [['firewall', 'shield', 'OS Firewall']];
+  if (S.tailscale) secNet.push(['tailscale', 'tailscale', 'Tailscale VPN']);
+  return [
+    ['Monitoring', mon],
+    ['Applications & Host', [['apps', 'box', 'Apps & Services'], ['files', 'folder', 'Files'], ['terminal', 'term', 'Terminal']]],
+    ['Security & Network', secNet],
+    ['Administration', [['settings', 'gear', 'Settings']]],
+  ];
+}
 const Theme = {
   get() { try { return localStorage.getItem('tns.theme') || 'light'; } catch (e) { return 'light'; } },
   apply(t) { document.documentElement.dataset.theme = t; },
@@ -429,8 +517,9 @@ function every(ms, fn, immediate = true) {
 }
 
 function route() {
-  const name = (location.hash.replace(/^#\/?/, '') || 'azure').split('?')[0];
-  const page = pages[name] ? name : (pages.azure ? 'azure' : 'dashboard');
+  const defPage = S.azure && pages.azure ? 'azure' : 'dashboard';
+  const name = (location.hash.replace(/^#\/?/, '') || defPage).split('?')[0];
+  const page = pages[name] ? name : defPage;
   if (page === curPage) return;
   cleanup.forEach(f => { try { f(); } catch (e) { console.warn(e); } });
   cleanup = [];
@@ -441,7 +530,7 @@ function route() {
   const p = pages[page];
   $('#pageTitle').textContent = p.title;
   $('#pageSub').textContent = p.sub || '';
-  $('#crumbCur').textContent = (NAV_FLAT.find(n => n[0] === page) || [, , p.title])[2];
+  $('#crumbCur').textContent = (getNav().flatMap(g => g[1]).find(n => n[0] === page) || [, , p.title])[2];
   updateNodeChrome();
   document.body.classList.remove('nav-open');
   const v = $('#view');
@@ -459,23 +548,24 @@ function updateNodeChrome() {
   const isRemote = cur && !cur.local;
   const label = cur ? cur.name : S.host;
   $('#tbHost').textContent = label || '—';
-  $('#tbNodeSub').textContent = cur && cur.privateIp ? cur.privateIp : '';
+  const ipSub = cur ? (cur.privateIp || cur.publicIp || '') : '';
+  $('#tbNodeSub').textContent = ipSub;
   const dot = $('#nodeDot');
   if (dot) dot.className = 'dot ' + (cur && cur.online === false ? 'bad' : 'ok');
   const btn = $('#nodeBtn');
   if (btn) btn.classList.toggle('remote', !!isRemote);
   const cn = $('#crumbNode');
-  if (cn) cn.textContent = curPage === 'azure' ? 'Resource Group' : (label || '—');
-  document.title = `Azure · ${label || S.host}`;
+  if (cn) cn.textContent = S.azure && (curPage === 'azure' || curPage === 'routes') ? 'Resource Group' : (label || '—');
+  document.title = `${S.azure ? (S.brandTitle || 'Azure') : 'Ubuntu · NVIDIA'} · ${label || S.host}`;
 
   const ban = $('#nodeBanner');
   if (ban) {
-    if (isRemote && curPage !== 'azure') {
+    if (isRemote && curPage !== 'azure' && curPage !== 'routes') {
       ban.classList.remove('hidden');
-      ban.innerHTML = `${ico('net', 'sm')}<span>Managing private server <b>${esc(cur.name)}</b> <span class="mono">(${esc(cur.privateIp || '')}${cur.subnet ? ' · ' + esc(cur.subnet) : ''})</span> via hub proxy <b>${esc(S.host)}</b></span>
+      ban.innerHTML = `${ico('net', 'sm')}<span>Managing remote server <b>${esc(cur.name)}</b> <span class="mono">(${esc(cur.privateIp || cur.publicIp || '')}${cur.subnet ? ' · ' + esc(cur.subnet) : ''})</span> via <b>${esc(S.host)}</b></span>
         <span style="flex:1"></span>
         <button class="btn sm" id="banBackHub">Back to ${esc(S.host)}</button>
-        <a class="btn sm primary" href="#/azure">Azure Infrastructure</a>`;
+        ${S.azure ? '<a class="btn sm primary" href="#/azure">Azure Infrastructure</a>' : ''}`;
       $('#banBackHub', ban).onclick = () => switchNode('local');
     } else {
       ban.classList.add('hidden');
@@ -487,22 +577,29 @@ function renderNodeMenu() {
   const menu = $('#nodeMenu');
   if (!menu) return;
   const list = S.nodes.length ? S.nodes : [{ id: 'local', name: S.host, local: true, online: true }];
-  menu.innerHTML = `<div class="node-menu-h">Servers in Resource Group (${list.length})</div>` +
+  const heading = S.azure ? `Servers in Resource Group (${list.length})` : (list.length > 1 ? `Managed Servers (${list.length})` : 'Managed Host');
+  const footLink = S.azure
+    ? `<a class="btn sm ghost" href="#/azure" id="nmFooter">${ico('cloud', 'sm')}Azure Infra</a>`
+    : (S.tailscale ? `<a class="btn sm ghost" href="#/tailscale" id="nmFooter">${ico('tailscale', 'sm')}Tailscale</a>`
+      : `<a class="btn sm ghost" href="#/dashboard" id="nmFooter">${ico('dash', 'sm')}Overview</a>`);
+  menu.innerHTML = `<div class="node-menu-h">${heading}</div>` +
     list.map(n => {
       const st = n.stats;
       const on = n.id === S.node;
+      const badgeText = n.local ? (S.azure ? 'Hub' : (list.length > 1 ? 'Hub' : (S.brandTitle || 'Local'))) : 'Private';
+      const meta = [n.privateIp || n.publicIp || '—', n.tailscaleIp ? 'TS ' + n.tailscaleIp : '', n.subnet, n.arch].filter(Boolean).join(' · ');
       return `<button class="node-opt ${on ? 'on' : ''}" data-nid="${esc(n.id)}">
         <i class="dot ${n.online ? 'ok' : 'bad'}"></i>
         <div class="node-opt-main">
-          <div class="node-opt-name">${esc(n.name)} <span class="badge ${n.local ? 'acc' : ''}">${n.local ? 'Hub' : 'Private'}</span></div>
-          <div class="node-opt-meta">${esc(n.privateIp || '—')}${n.subnet ? ' · ' + esc(n.subnet) : ''}${n.arch ? ' · ' + esc(n.arch) : ''}</div>
+          <div class="node-opt-name">${esc(n.name)} <span class="badge ${n.local ? 'acc' : ''}">${esc(badgeText)}</span></div>
+          <div class="node-opt-meta">${esc(meta)}</div>
         </div>
         <div class="node-opt-stat">${n.online && st ? `CPU ${st.cpu.toFixed(0)}%<br>RAM ${st.mem.toFixed(0)}%` : (n.online ? 'Online' : '<span style="color:var(--bad)">Offline</span>')}</div>
       </button>`;
     }).join('') +
-    `<div class="node-menu-foot"><span class="card-sub" style="font-size:12px;padding-left:6px">Managed via Hub ${esc(S.host)}</span><a class="btn sm ghost" href="#/azure" id="nmAzure">${ico('cloud', 'sm')}Azure Infra</a></div>`;
+    `<div class="node-menu-foot"><span class="card-sub" style="font-size:12px;padding-left:6px">${esc(S.azure ? 'Managed via Hub ' + S.host : (S.location || S.consoleHost || S.host))}</span>${footLink}</div>`;
   menu.onclick = e => {
-    if (e.target.closest('#nmAzure')) { menu.classList.add('hidden'); return; }
+    if (e.target.closest('#nmFooter')) { menu.classList.add('hidden'); return; }
     const b = e.target.closest('[data-nid]');
     if (!b) return;
     menu.classList.add('hidden');
@@ -540,7 +637,7 @@ function switchNode(id, targetPage) {
     else location.hash = '#/' + targetPage;
     return;
   }
-  if (changed && curPage && curPage !== 'azure' && curPage !== 'terminal') {
+  if (changed && curPage && curPage !== 'azure' && curPage !== 'routes' && curPage !== 'terminal') {
     curPage = null;
     route();
   }
@@ -657,9 +754,20 @@ async function passkeyRegister(name) {
 async function boot() {
   let st;
   try { st = await (await fetch('/api/auth/state')).json(); } catch (e) { document.body.innerHTML = '<p style="padding:20px">Unable to connect to server.</p>'; return; }
-  S.host = st.hostname; S.demo = st.demo; S.needToken = !!st.needToken;
+  S.host = st.hostname; S.demo = st.demo; S.needToken = !!st.needToken; S.azure = !!st.azure;
+  S.provider = st.provider || (S.azure ? 'azure' : 'server');
+  S.providerName = st.providerName || (S.azure ? 'Microsoft Azure' : 'Linux Server');
+  S.brandTitle = st.brandTitle || (S.azure ? 'Azure' : 'TNS');
+  S.brandSub = st.brandSub || (S.azure ? 'Cloud Console' : 'Server Console');
+  S.location = st.location || '';
+  S.spec = st.spec || '';
+  S.consoleHost = st.consoleHost || '';
+  S.tailscale = !!st.tailscale;
+  S.docker = !!st.docker;
+  S.nginx = !!st.nginx;
+  S.ai = !!st.ai;
   S.hasPasskey = !!st.hasPasskey; S.passkeyOnly = !!st.passkeyOnly;
-  document.title = `Azure · ${st.hostname}`;
+  applyBranding(st);
   if (st.setup) showAuth('setup');
   else if (!st.authed) showAuth('login');
   else startApp();
@@ -753,7 +861,7 @@ function startApp() {
   $('#demoBadge').classList.toggle('hidden', !S.demo);
   if (appStarted) { curPage = null; route(); return; }
   appStarted = true;
-  $('#navList').innerHTML = NAV.map(([group, items]) => `<div class="nav-group">${group}</div>` + items.map(([id, icon, label]) =>
+  $('#navList').innerHTML = getNav().map(([group, items]) => `<div class="nav-group">${group}</div>` + items.map(([id, icon, label]) =>
     `<a class="nav-item" href="#/${id}" data-page="${id}" title="${label}">${ico(icon)}<span>${label}</span></a>`).join('')).join('');
   $('#menuBtn').onclick = () => document.body.classList.toggle('nav-open');
   $('#navScrim').onclick = () => document.body.classList.remove('nav-open');
@@ -776,6 +884,32 @@ pages.dashboard = {
   mount(v) {
     v.innerHTML = `
     <div class="grid g4">${gaugeHTML('gCpu', 'CPU')}${gaugeHTML('gMem', 'Memory')}${gaugeHTML('gDisk', 'Disk /')}${gaugeHTML('gLoad', 'System Load')}</div>
+    ${!S.azure ? `<div class="grid g4 mt" id="dashStack">
+      <a class="card stack-card" href="#/apps?tab=docker" data-apptab="docker">
+        <div class="stack-top">${ico('box')}<span>Docker Containers</span><span class="sp"></span><span id="stkDkBadge"></span></div>
+        <div class="stack-val" id="stkDkVal">—</div>
+        <div class="stack-sub" id="stkDkSub">Loading…</div>
+      </a>
+      <a class="card stack-card" href="#/apps?tab=sites" data-apptab="sites">
+        <div class="stack-top">${ico('globe')}<span>Nginx Websites</span><span class="sp"></span><span id="stkNgBadge"></span></div>
+        <div class="stack-val" id="stkNgVal">—</div>
+        <div class="stack-sub" id="stkNgSub">Loading…</div>
+      </a>
+      <a class="card stack-card" href="#/firewall">
+        <div class="stack-top">${ico('shield')}<span>OS Firewall</span><span class="sp"></span><span id="stkFwBadge"></span></div>
+        <div class="stack-val" id="stkFwVal">—</div>
+        <div class="stack-sub" id="stkFwSub">Loading…</div>
+      </a>
+      ${S.tailscale ? `<a class="card stack-card" href="#/tailscale">
+        <div class="stack-top">${ico('tailscale')}<span>Tailscale VPN</span><span class="sp"></span><span id="stkNetBadge"></span></div>
+        <div class="stack-val" id="stkNetVal">—</div>
+        <div class="stack-sub" id="stkNetSub">Loading…</div>
+      </a>` : `<a class="card stack-card" href="#/apps?tab=ports" data-apptab="ports">
+        <div class="stack-top">${ico('plug')}<span>Listening Ports</span><span class="sp"></span><span id="stkNetBadge"></span></div>
+        <div class="stack-val" id="stkNetVal">—</div>
+        <div class="stack-sub" id="stkNetSub">Loading…</div>
+      </a>`}
+    </div>` : ''}
     <div class="grid g-main mt">
       <div class="card"><div class="card-h"><span class="card-t">CPU &amp; Memory</span>
         <span class="legend"><span><i style="background:var(--c1)"></i>CPU <b id="lgCpu">—</b></span><span><i style="background:var(--c2)"></i>RAM <b id="lgMem">—</b></span></span>
@@ -826,11 +960,19 @@ pages.dashboard = {
       const i = S.info;
       if (!i) return;
       const ips = (i.ips || []).slice(0, 4).map(x => `${esc(x.addr)} <span class="dim">(${esc(x.iface)})</span>`).join('<br>');
-      if (i.fqdn) $('#pageSub').textContent = `Real-time server metrics · ${i.fqdn}`;
+      if (i.azureVmSize) {
+        if (i.fqdn) $('#pageSub').textContent = `Real-time server metrics · ${i.fqdn}`;
+      } else {
+        const subParts = [i.providerName, i.location, i.consoleHost || i.ptr].filter(Boolean);
+        if (subParts.length) $('#pageSub').textContent = subParts.join(' · ');
+      }
       $('#sysInfo').innerHTML = `
-        <dt>Hostname</dt><dd>${esc(i.hostname)}</dd>
+        ${!i.azureVmSize && i.providerName ? `<dt>Provider</dt><dd>${esc(i.providerName)}${i.location ? ' · ' + esc(i.location) : ''}${i.asn ? '<br><span class="dim">' + esc(i.asn) + '</span>' : ''}</dd>` : ''}
+        <dt>Hostname</dt><dd>${esc(i.hostname)}${i.ptr && i.ptr !== i.hostname ? `<br><span class="dim">${esc(i.ptr)}</span>` : ''}</dd>
         ${i.fqdn ? `<dt>Azure DNS</dt><dd><a href="https://${esc(i.fqdn)}${location.port ? ':' + esc(location.port) : ''}" target="_blank" rel="noopener">${esc(i.fqdn)}</a></dd>` : ''}
-        ${i.publicIp ? `<dt>Public IP</dt><dd>${esc(i.publicIp)}</dd>` : ''}
+        ${!i.fqdn && i.consoleHost ? `<dt>Domain</dt><dd><a href="https://${esc(i.consoleHost)}" target="_blank" rel="noopener">${esc(i.consoleHost)}</a></dd>` : ''}
+        ${i.publicIp ? `<dt>Public IP</dt><dd>${esc(i.publicIp)}${i.ipv6 ? '<br><span class="dim">' + esc(i.ipv6) + '</span>' : ''}</dd>` : ''}
+        ${!i.azureVmSize && i.tailscaleIp ? `<dt>Tailscale</dt><dd><a href="#/tailscale">${esc(i.tailscaleIp)}</a></dd>` : ''}
         ${i.azureVmSize ? `<dt>Azure VM</dt><dd>${esc(i.azureVmSize)}${i.azureLocation ? ' · ' + esc(i.azureLocation) : ''}${i.azureRg ? ' · ' + esc(i.azureRg) : ''}</dd>` : ''}
         <dt>OS</dt><dd>${esc(i.platform || i.os)} ${esc(i.platformVersion || '')}</dd>
         <dt>Kernel</dt><dd>${esc(i.kernel || '—')} · ${esc(i.arch)}</dd>
@@ -843,7 +985,8 @@ pages.dashboard = {
 
     const off = onStats(s => {
       setGauge($('#gCpu'), s.cpu, `${(s.cores || []).length} threads`, s.temp ? `Temp ${s.temp.toFixed(0)}°C` : 'Average across all cores');
-      setGauge($('#gMem'), s.mem, `${fmtBytes(s.memUsed)} / ${fmtBytes(s.memTotal)}`, s.swapTotal ? `Swap ${fmtBytes(s.swapUsed)} / ${fmtBytes(s.swapTotal)}` : 'No swap');
+      const memSub = s.swapTotal ? `Swap ${fmtBytes(s.swapUsed)} / ${fmtBytes(s.swapTotal)}` : (s.memCache ? `Cache ${fmtBytes(s.memCache)} · No swap` : 'No swap');
+      setGauge($('#gMem'), s.mem, `${fmtBytes(s.memUsed)} / ${fmtBytes(s.memTotal)}`, memSub);
       const root = (s.disks || []).find(d => d.mount === '/' || d.mount === '/System/Volumes/Data') || (s.disks || [])[0];
       if (root) setGauge($('#gDisk'), root.pct, `${fmtBytes(root.used)} / ${fmtBytes(root.total)}`, `${root.fs} · ${root.device}`);
       const th = (s.cores || []).length || 1;
@@ -877,6 +1020,74 @@ pages.dashboard = {
         <td><div class="acts"><button class="btn sm icon ghost" data-kill="${p.pid}" data-name="${esc(p.name)}" title="Terminate process">${ico('x', 'sm')}</button></div></td></tr>`).join('');
     };
     every(4000, loadProcs);
+    if (!S.azure && $('#dashStack')) {
+      $('#dashStack').onclick = e => {
+        const a = e.target.closest('[data-apptab]');
+        if (a) LS.set('appsTab', a.dataset.apptab);
+      };
+      const loadStack = async () => {
+        const reqs = [
+          api('/api/docker'),
+          api('/api/sites'),
+          api('/api/firewall'),
+          S.tailscale ? api('/api/tailscale/status') : api('/api/sys/ports'),
+        ];
+        const [rDk, rNg, rFw, rNet] = await Promise.allSettled(reqs);
+        if (!$('#dashStack')) return;
+        if (rDk.status === 'fulfilled') {
+          const d = rDk.value;
+          if (d.available) {
+            const cs = d.containers || [];
+            const run = cs.filter(c => c.state === 'running').length;
+            $('#stkDkBadge').innerHTML = `<span class="badge ${run === cs.length && cs.length ? 'ok' : (run ? 'acc' : '')}">${d.version ? 'v' + esc(d.version) : 'Ready'}</span>`;
+            $('#stkDkVal').textContent = cs.length ? `${run}/${cs.length} running` : '0 containers';
+            $('#stkDkSub').textContent = cs.map(c => c.name).slice(0, 3).join(', ') || 'No containers';
+          } else {
+            $('#stkDkBadge').innerHTML = '<span class="badge">Off</span>';
+            $('#stkDkVal').textContent = 'Unavailable';
+            $('#stkDkSub').textContent = d.note || 'Docker not running';
+          }
+        }
+        if (rNg.status === 'fulfilled') {
+          const d = rNg.value;
+          if (d.available) {
+            const sites = (d.sites || []).filter(s => s.name !== '00-block-ip' && (s.kind === 'sites' || (s.domains && s.domains.length) || (s.listen && s.listen.length)));
+            const on = sites.filter(s => s.enabled);
+            $('#stkNgBadge').innerHTML = `<span class="badge ${d.running ? 'ok' : 'bad'}">${d.running ? 'RUNNING' : 'STOPPED'}</span>`;
+            $('#stkNgVal').textContent = `${on.length} enabled`;
+            $('#stkNgSub').textContent = on.flatMap(s => (s.domains || []).length ? s.domains : [s.name]).slice(0, 3).join(', ') || esc(d.version || '');
+          } else {
+            $('#stkNgBadge').innerHTML = '<span class="badge">None</span>';
+            $('#stkNgVal').textContent = 'Not installed';
+            $('#stkNgSub').textContent = 'Manage web servers';
+          }
+        }
+        if (rFw.status === 'fulfilled') {
+          const d = rFw.value;
+          $('#stkFwBadge').innerHTML = `<span class="badge ${d.active ? 'ok' : 'warn'}">${esc((d.backend || 'none').toUpperCase())}</span>`;
+          $('#stkFwVal').textContent = d.active ? `${(d.rules || []).length} rules` : 'Inactive';
+          $('#stkFwSub').textContent = d.default || 'Host firewall';
+        }
+        if (rNet.status === 'fulfilled') {
+          const d = rNet.value;
+          if (S.tailscale) {
+            const running = d.backendState === 'Running';
+            const ip4 = d.self && (d.self.ips || []).find(x => !x.includes(':')) || '';
+            const peers = d.peers || [];
+            const pon = peers.filter(p => p.online).length;
+            $('#stkNetBadge').innerHTML = `<span class="badge ${running ? 'ok' : 'warn'}">${esc(d.backendState || 'Off')}</span>`;
+            $('#stkNetVal').textContent = ip4 || 'Not linked';
+            $('#stkNetSub').textContent = running ? `${pon}/${peers.length} peers online` : 'Open Tailscale tab to link';
+          } else {
+            const ps = d.ports || [];
+            $('#stkNetBadge').innerHTML = '<span class="badge acc">Sockets</span>';
+            $('#stkNetVal').textContent = `${ps.length} listening`;
+            $('#stkNetSub').textContent = ps.slice(0, 4).map(p => ':' + p.port).join(' · ') || 'No ports';
+          }
+        }
+      };
+      every(30000, loadStack);
+    }
     $('#procSeg').onclick = e => {
       const b = e.target.closest('button'); if (!b) return;
       sortBy = b.dataset.s;

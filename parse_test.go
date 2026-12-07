@@ -2,6 +2,8 @@ package main
 
 import (
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -115,5 +117,29 @@ func TestHostAllowed(t *testing.T) {
 		if got := hostAllowed(dom, req); got != c.ok {
 			t.Fatalf("host=%q remote=%q: got %v want %v", c.host, c.remote, got, c.ok)
 		}
+	}
+}
+
+func TestEnabledSiteLinksPrefixedSymlink(t *testing.T) {
+	dir := t.TempDir()
+	avail := filepath.Join(dir, "sites-available")
+	enabled := filepath.Join(dir, "sites-enabled")
+	if err := os.MkdirAll(avail, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(enabled, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(avail, "yolth.site.conf")
+	if err := os.WriteFile(target, []byte("server { server_name yolth.site; }"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(enabled, "yolth-yolth.site.conf")
+	if err := os.Symlink("../sites-available/yolth.site.conf", linkPath); err != nil {
+		t.Fatal(err)
+	}
+	links := enabledSiteLinks(dir)
+	if links["yolth.site.conf"] != linkPath {
+		t.Fatalf("expected symlink %q for yolth.site.conf, got %v", linkPath, links)
 	}
 }

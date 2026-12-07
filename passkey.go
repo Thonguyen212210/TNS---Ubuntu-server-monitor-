@@ -300,9 +300,14 @@ func handlePasskeyRegBegin(w http.ResponseWriter, r *http.Request) {
 		}
 		excl = append(excl, item)
 	}
+	meta := getServerMeta()
+	rpName := "TNS Server Console"
+	if meta.BrandTitle != "" {
+		rpName = meta.BrandTitle + " " + meta.BrandSub
+	}
 	writeJSON(w, map[string]any{
 		"challenge": ch,
-		"rp":        map[string]string{"name": "Azure Cloud Console", "id": rpID},
+		"rp":        map[string]string{"name": rpName, "id": rpID},
 		"user": map[string]string{
 			"id":          store.ensureUserHandle(),
 			"name":        "admin@" + rpID,

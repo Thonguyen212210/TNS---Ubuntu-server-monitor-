@@ -124,9 +124,10 @@ func validSession(r *http.Request) bool {
 }
 
 func setSessionCookie(w http.ResponseWriter, r *http.Request, tok string, maxAge int) {
+	isHTTPS := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookie, Value: tok, Path: "/", HttpOnly: true,
-		SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil, MaxAge: maxAge,
+		SameSite: http.SameSiteStrictMode, Secure: isHTTPS, MaxAge: maxAge,
 	})
 }
 
@@ -165,7 +166,18 @@ var (
 func clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(xri) != nil {
+			return xri
+		}
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			first := strings.TrimSpace(strings.Split(xff, ",")[0])
+			if net.ParseIP(first) != nil {
+				return first
+			}
+		}
 	}
 	return host
 }
@@ -203,15 +215,28 @@ func clearFail(ip string) {
 
 func handleAuthState(w http.ResponseWriter, r *http.Request) {
 	host, _ := os.Hostname()
+	meta := getServerMeta()
 	writeJSON(w, map[string]any{
-		"setup":       !store.hasPassword(),
-		"needToken":   !store.hasPassword() && !isLoopback(r),
-		"authed":      validSession(r),
-		"hasPasskey":  store.hasPasskeys(),
-		"passkeyOnly": store.isPasskeyOnly(),
-		"hostname":    host,
-		"version":     appVersion,
-		"demo":        *flagDemo,
+		"setup":        !store.hasPassword(),
+		"needToken":    !store.hasPassword() && !isLoopback(r),
+		"authed":       validSession(r),
+		"hasPasskey":   store.hasPasskeys(),
+		"passkeyOnly":  store.isPasskeyOnly(),
+		"hostname":     host,
+		"version":      appVersion,
+		"demo":         *flagDemo,
+		"azure":        meta.Provider == "azure",
+		"provider":     meta.Provider,
+		"providerName": meta.ProviderName,
+		"brandTitle":   meta.BrandTitle,
+		"brandSub":     meta.BrandSub,
+		"location":     meta.Location,
+		"spec":         meta.Spec,
+		"consoleHost":  meta.ConsoleHost,
+		"tailscale":    hasCmd("tailscale"),
+		"docker":       hasDockerAvailable(),
+		"nginx":        nginxRoot() != "",
+		"ai":           hasAnyAICLI(),
 	})
 }
 
@@ -339,10 +364,15 @@ func ensureSelfSignedCert(dir string) (string, string, error) {
 		return "", "", err
 	}
 	host, _ := os.Hostname()
+	meta := getServerMeta()
+	orgName := "TNS Server Console"
+	if meta.BrandTitle != "" {
+		orgName = meta.BrandTitle + " " + meta.BrandSub
+	}
 	serial, _ := rand.Int(rand.Reader, big.NewInt(1<<62))
 	tmpl := x509.Certificate{
 		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: host, Organization: []string{"Azure TNS Console"}},
+		Subject:      pkix.Name{CommonName: host, Organization: []string{orgName}},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().AddDate(5, 0, 0),
 		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,

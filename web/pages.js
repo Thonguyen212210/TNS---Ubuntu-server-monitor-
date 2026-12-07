@@ -137,7 +137,8 @@ pages.apps = {
   title: 'Apps & Services', sub: 'Docker containers, Nginx websites, systemd services, and listening ports',
   mount(v) {
     const tabs = [['docker', 'Docker'], ['sites', 'Websites'], ['services', 'Services'], ['ports', 'Open Ports']];
-    let tab = LS.get('appsTab', 'docker');
+    const qTab = new URLSearchParams(location.hash.split('?')[1] || '').get('tab');
+    let tab = tabs.some(x => x[0] === qTab) ? qTab : LS.get('appsTab', 'docker');
     v.innerHTML = `<div class="tabs" id="appTabs">${tabs.map(([k, l]) => `<button class="tab" data-t="${k}">${l}</button>`).join('')}</div><div id="appBody"></div>`;
     let stop = null;
     const show = t => {
@@ -236,6 +237,7 @@ const appTabs = {
         </div>
         <div class="row"><label class="switch" title="${s.enabled ? 'Disable' : 'Enable'} site"><input type="checkbox" ${s.enabled ? 'checked' : ''} data-toggle="${esc(s.name)}" data-kind="${esc(s.kind)}"><i></i></label>
           <span class="card-sub">${s.enabled ? 'Enabled' : 'Disabled'}</span><span style="flex:1"></span>
+          ${d.certbot && s.enabled && (s.domains || []).length && !s.ssl ? `<button class="btn sm" data-ssl="${esc(s.name)}" data-kind="${esc(s.kind)}" data-domains="${esc((s.domains || []).join(' '))}" title="Issue Let's Encrypt SSL via Certbot">${ico('shield', 'sm')}SSL</button>` : ''}
           <button class="btn sm" data-edit="${esc(s.name)}" data-kind="${esc(s.kind)}">${ico('edit', 'sm')}Edit</button>
           <button class="btn sm icon danger" data-delsite="${esc(s.name)}" data-kind="${esc(s.kind)}" title="Delete">${ico('trash', 'sm')}</button></div></div>`).join('')
         || '<div class="empty">No websites configured</div>';
@@ -270,13 +272,23 @@ const appTabs = {
       $('input', m).focus();
     };
     el.onclick = async e => {
-      const ed = e.target.closest('[data-edit]'), del = e.target.closest('[data-delsite]');
+      const ed = e.target.closest('[data-edit]'), del = e.target.closest('[data-delsite]'), ssl = e.target.closest('[data-ssl]');
+      if (ssl) {
+        const { ssl: name, kind, domains } = ssl.dataset;
+        if (!await confirmBox(`Issue a free Let's Encrypt SSL certificate via Certbot for <b class="mono">${esc(domains)}</b>?`, { ok: 'Issue SSL' })) return;
+        ssl.disabled = true;
+        toast('Requesting Let\'s Encrypt SSL for ' + domains + '…');
+        await act({ op: 'ssl', name, kind, domain: domains }, 'SSL certificate issued & Nginx reloaded');
+        return;
+      }
       if (ed) {
         const { edit: name, kind } = ed.dataset;
         const r = await api(`/api/sites/file?kind=${encodeURIComponent(kind)}&name=${encodeURIComponent(name)}`).catch(toastErr);
         if (!r) return;
-        const m = openModal({ title: esc(r.path), size: 'lg', flush: true, body: '<div style="flex:1;display:flex;min-height:0" id="ed"></div>',
-          foot: `<span class="card-sub" style="margin-right:auto">Saving runs <span class="mono">nginx -t</span>; invalid configs are rolled back automatically.</span><button class="btn" data-close>Close</button><button class="btn primary" id="edSave">${ico('save', 'sm')}Save &amp; Reload</button>` });
+        const m = openModal({
+          title: esc(r.path), size: 'lg', flush: true, body: '<div style="flex:1;display:flex;min-height:0" id="ed"></div>',
+          foot: `<span class="card-sub" style="margin-right:auto">Saving runs <span class="mono">nginx -t</span>; invalid configs are rolled back automatically.</span><button class="btn" data-close>Close</button><button class="btn primary" id="edSave">${ico('save', 'sm')}Save &amp; Reload</button>`
+        });
         const save = async val => { if (await act({ op: 'save', kind, name, content: val })) m.close(); };
         const ce = codeEditor($('#ed', m), r.content, { onSave: save });
         $('#edSave', m).onclick = () => save(ce.value);
@@ -779,16 +791,17 @@ pages.settings = {
         </form></div>
       <div class="card"><div class="card-h"><span class="card-t">Security Recommendations</span></div>
         <div class="alerts" style="max-height:none">
-          <div class="alert info">${ico('shield')}<div><b>HTTPS &amp; Domain-Only Access</b><p>Served over HTTPS with automatic Let's Encrypt TLS certificates and direct IP access blocked.</p></div></div>
+          <div class="alert info">${ico('shield')}<div><b>HTTPS &amp; Domain-Only Access</b><p>Served over HTTPS with direct IP access blocked on web ports.</p></div></div>
           <div class="alert info">${ico('key')}<div><b>Phishing-Resistant Passkeys</b><p>Register a Passkey (Touch ID / Face ID / YubiKey) and enable Passkey-only mode to eliminate password attacks.</p></div></div>
-          <div class="alert info">${ico('term')}<div><b>Root Privileges</b><p>Terminal and File Manager run as root across managed VMs. Only share console credentials with administrators.</p></div></div>
+          <div class="alert info">${ico('term')}<div><b>Root Privileges</b><p>Terminal and File Manager run as root on the server. Only share console credentials with administrators.</p></div></div>
           <div class="alert info">${ico('globe')}<div><b>IP Geolocation</b><p>Login IP locations are resolved via ip-api.com and cached locally. Disable with <span class="mono">-nogeo</span>.</p></div></div>
         </div></div>
       <div class="card"><div class="card-h"><span class="card-t">About</span></div><dl class="kv" id="aboutKv"></dl></div>
     </div>`;
     const i = S.info || {};
     const cur = S.currentNode();
-    $('#aboutKv').innerHTML = `<dt>Version</dt><dd>Azure Cloud Console 1.2.0</dd><dt>Hub Server</dt><dd>${esc(S.host)}</dd><dt>Active Node</dt><dd>${esc(cur.name)} (${cur.local ? 'Hub' : 'Private Node'})</dd><dt>OS</dt><dd>${esc((i.platform || i.os || '') + ' ' + (i.platformVersion || ''))}</dd>
+    const roleLbl = cur.local ? (S.azure || S.nodes.length > 1 ? 'Hub' : (S.brandTitle || 'Local')) : 'Private Node';
+    $('#aboutKv').innerHTML = `<dt>Version</dt><dd>${esc(S.brandTitle || 'TNS')} ${esc(S.brandSub || 'Console')} 1.3.10</dd>${i.providerName ? `<dt>Provider</dt><dd>${esc(i.providerName)}${i.location ? ' · ' + esc(i.location) : ''}</dd>` : ''}<dt>Host Server</dt><dd>${esc(S.host)}</dd><dt>Active Node</dt><dd>${esc(cur.name)} (${esc(roleLbl)})</dd><dt>OS</dt><dd>${esc((i.platform || i.os || '') + ' ' + (i.platformVersion || ''))}</dd>
       <dt>Connection</dt><dd>${esc(location.protocol.replace(':', '').toUpperCase())} · ${esc(location.host)}</dd><dt>Demo Mode</dt><dd>${S.demo ? 'enabled' : 'disabled'}</dd>`;
 
     const loadPasskeys = async () => {
