@@ -801,7 +801,7 @@ pages.settings = {
     const i = S.info || {};
     const cur = S.currentNode();
     const roleLbl = cur.local ? (S.azure || S.nodes.length > 1 ? 'Hub' : (S.brandTitle || 'Local')) : 'Private Node';
-    $('#aboutKv').innerHTML = `<dt>Version</dt><dd>${esc(S.brandTitle || 'TNS')} ${esc(S.brandSub || 'Console')} 1.4.1</dd>${i.providerName ? `<dt>Provider</dt><dd>${esc(i.providerName)}${i.location ? ' · ' + esc(i.location) : ''}</dd>` : ''}<dt>Host Server</dt><dd>${esc(S.host)}</dd><dt>Active Node</dt><dd>${esc(cur.name)} (${esc(roleLbl)})</dd><dt>OS</dt><dd>${esc((i.platform || i.os || '') + ' ' + (i.platformVersion || ''))}</dd>
+    $('#aboutKv').innerHTML = `<dt>Version</dt><dd>${esc(S.brandTitle || 'TNS')} ${esc(S.brandSub || 'Console')} 1.4.2</dd>${i.providerName ? `<dt>Provider</dt><dd>${esc(i.providerName)}${i.location ? ' · ' + esc(i.location) : ''}</dd>` : ''}<dt>Host Server</dt><dd>${esc(S.host)}</dd><dt>Active Node</dt><dd>${esc(cur.name)} (${esc(roleLbl)})</dd><dt>OS</dt><dd>${esc((i.platform || i.os || '') + ' ' + (i.platformVersion || ''))}</dd>
       <dt>Connection</dt><dd>${esc(location.protocol.replace(':', '').toUpperCase())} · ${esc(location.host)}</dd><dt>Demo Mode</dt><dd>${S.demo ? 'enabled' : 'disabled'}</dd>`;
 
     const loadPasskeys = async () => {

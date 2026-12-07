@@ -521,3 +521,87 @@ func TestAIRouterOAuthCallbackAndJWTMetadata(t *testing.T) {
 		t.Fatalf("expected completed flow status with Google email, got %+v", stOut)
 	}
 }
+
+func TestAIRouterGoogleAppConfigAndLoopbackRelay(t *testing.T) {
+	setupTestAIRouter(t)
+	oldKey := aiIngestKeyVal
+	defer func() { aiIngestKeyVal = oldKey }()
+	ingestKey := ensureAIIngestKey()
+
+	tokSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{
+			"access_token":  "ya29.loopback-google",
+			"refresh_token": "1//loopback-rt",
+			"id_token":      makeFakeIDToken(map[string]any{"email": "loopback@example.com"}),
+			"expires_in":    3600,
+		})
+	}))
+	defer tokSrv.Close()
+	oldGoogle := googleOAuthTokenURL
+	googleOAuthTokenURL = tokSrv.URL
+	defer func() { googleOAuthTokenURL = oldGoogle }()
+
+	// Save default Google OAuth Client ID/Secret cleanly and verify state redacts secret
+	saveRec := httptest.NewRecorder()
+	handleAIRouterGoogleAppSave(saveRec, httptest.NewRequest(http.MethodPost, "/api/ai-router/google-oauth-app",
+		strings.NewReader(`{"clientId":"desk-client-id-123456.apps.googleusercontent.com","clientSecret":"SUPER_SECRET_SHOULD_NOT_LEAK"}`)))
+	if saveRec.Code != http.StatusOK {
+		t.Fatalf("google-oauth-app save failed: %d %s", saveRec.Code, saveRec.Body.String())
+	}
+
+	stateRec := httptest.NewRecorder()
+	handleAIRouterState(stateRec, httptest.NewRequest(http.MethodGet, "/api/ai-router/state", nil))
+	stateStr := stateRec.Body.String()
+	if strings.Contains(stateStr, "SUPER_SECRET_SHOULD_NOT_LEAK") || strings.Contains(stateStr, "desk-client-id-123456") {
+		t.Fatalf("leaked raw Google OAuth client credentials in state response: %s", stateStr)
+	}
+	if !strings.Contains(stateStr, `"googleOAuthConfigured":true`) {
+		t.Fatalf("expected googleOAuthConfigured=true in state")
+	}
+
+	// Start Google OAuth using saved defaults + loopback redirectMode without passing clientId
+	startRec := httptest.NewRecorder()
+	handleAIRouterOAuthStart(startRec, httptest.NewRequest(http.MethodPost, "/api/ai-router/oauth/start",
+		strings.NewReader(`{"provider":"google","redirectMode":"loopback"}`)))
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("start failed: %d %s", startRec.Code, startRec.Body.String())
+	}
+	var gRes struct {
+		FlowID      string `json:"flowId"`
+		AuthURL     string `json:"authUrl"`
+		RedirectURI string `json:"redirectUri"`
+	}
+	_ = json.Unmarshal(startRec.Body.Bytes(), &gRes)
+	if gRes.RedirectURI != "http://localhost:8085/oauth2callback" {
+		t.Fatalf("expected loopback redirect URI, got %s", gRes.RedirectURI)
+	}
+	gU, _ := url.Parse(gRes.AuthURL)
+
+	// Simulate contabo-ai-sync relay forwarding browser callback from localhost:8085 -> /api/ai/oauth-relay
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/ai/oauth-relay" {
+			handleAIRouterOAuthRelay(w, r)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer hubSrv.Close()
+
+	relayHandler := newOAuthLoopbackRelayHandler(hubSrv.URL, ingestKey)
+	cbRec := httptest.NewRecorder()
+	relayHandler.ServeHTTP(cbRec, httptest.NewRequest(http.MethodGet, "/oauth2callback?code=g_loop_1&state="+gU.Query().Get("state"), nil))
+	if cbRec.Code != http.StatusOK || !strings.Contains(cbRec.Body.String(), "AI Account Connected") {
+		t.Fatalf("relay HTML response unexpected: %d %s", cbRec.Code, cbRec.Body.String())
+	}
+
+	stRec := httptest.NewRecorder()
+	handleAIRouterOAuthStatus(stRec, httptest.NewRequest(http.MethodGet, "/api/ai-router/oauth/status?flowId="+gRes.FlowID, nil))
+	var stOut struct {
+		Done    bool                   `json:"done"`
+		Account *AIRouterAccountPublic `json:"account"`
+	}
+	_ = json.Unmarshal(stRec.Body.Bytes(), &stOut)
+	if !stOut.Done || stOut.Account == nil || stOut.Account.Email != "loopback@example.com" {
+		t.Fatalf("expected completed loopback relay flow, got %+v", stOut)
+	}
+}

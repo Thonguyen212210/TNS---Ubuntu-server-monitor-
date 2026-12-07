@@ -72,6 +72,14 @@ pages['ai-router'] = {
             <button class="btn sm" id="arBulkImportBtn">${ico('up', 'sm')}Bulk / JSON Import</button>
             <button class="btn sm primary" id="arAddAccBtn">${ico('plus', 'sm')}Add Account</button>
           </div>
+          <div class="row" id="arQuickConnectBar" style="padding:10px 16px;border-bottom:1px solid var(--line);background:var(--panel-2);gap:8px;flex-wrap:wrap">
+            <span class="dim" style="font-size:12px;font-weight:600">Quick OAuth Login:</span>
+            <button type="button" class="btn sm" data-quick-oauth="claude">${ico('link', 'sm')}Connect Claude</button>
+            <button type="button" class="btn sm" data-quick-oauth="codex">${ico('link', 'sm')}Connect Codex (ChatGPT)</button>
+            <button type="button" class="btn sm" data-quick-oauth="google">${ico('link', 'sm')}Connect Google</button>
+            <span class="sp"></span>
+            <span class="dim" style="font-size:11.5px">Auto-captures <span class="mono">localhost:1455/8085</span> when <span class="mono">contabo-ai-sync</span> runs on Mac</span>
+          </div>
           <div class="tbl-wrap">
             <table class="tbl">
               <thead>
@@ -680,7 +688,7 @@ pages['ai-router'] = {
             ? 'Paste Authentication Code (code#state)…'
             : 'Paste full redirected callback URL (or ?code=...)…';
 
-          if (r.flowType === 'web_callback') {
+          if (r.flowType === 'web_callback' || r.flowType === 'paste_callback') {
             oauthPollTimer = setInterval(async () => {
               if (!curFlow || curFlow.flowId !== r.flowId) return;
               try {
@@ -696,7 +704,7 @@ pages['ai-router'] = {
                   }
                 }
               } catch (_) {}
-            }, 2000);
+            }, 1500);
           }
           toast('OAuth login link ready');
         } catch (e) { toastErr(e); }
@@ -1063,6 +1071,153 @@ pages['ai-router'] = {
       provFilter = b.dataset.pf;
       $$('#arProvFilter button').forEach(x => x.classList.toggle('on', x === b));
       renderAccounts();
+    };
+
+    const openQuickOAuthModal = async (prov) => {
+      const titles = { claude: 'Connect Claude (OAuth)', codex: 'Connect Codex / ChatGPT (OAuth)', google: 'Connect Google Gemini (OAuth)' };
+      let poll = null;
+      let activeFlow = null;
+      const stopPoll = () => { if (poll) { clearInterval(poll); poll = null; } };
+      const m = openModal({
+        title: titles[prov] || 'Connect OAuth Account',
+        onClose: stopPoll,
+        body: `<div id="arQBody"><div class="dim" style="padding:14px">Preparing login link…</div></div>`,
+        foot: `<button class="btn" data-close>Close</button><span id="arQFootAct"></span>`,
+      });
+
+      const startAndShowFlow = async (extraOpts = {}) => {
+        stopPoll();
+        $('#arQBody', m).innerHTML = `<div class="dim" style="padding:14px">Generating PKCE login link…</div>`;
+        $('#arQFootAct', m).innerHTML = '';
+        const r = await api('/api/ai-router/oauth/start', Object.assign({ body: Object.assign({ provider: prov, tier: 1 }, extraOpts) }));
+        activeFlow = r;
+        const canPaste = true;
+        const placeholder = r.flowType === 'paste_code'
+          ? 'Paste Authentication Code (code#state)…'
+          : 'Auto-waiting for callback (or paste redirected URL here)…';
+        $('#arQBody', m).innerHTML = `<form class="form" id="arQForm">
+          <div class="note info" style="margin:0">${esc(r.instructions || '')}</div>
+          <label class="field"><span>OAuth Login URL (open on any browser or copy to another device)</span>
+            <div class="row" style="gap:6px">
+              <input type="text" readonly class="mono" id="arQUrl" style="flex:1;min-width:180px;font-size:11.5px" value="${esc(r.authUrl || '')}">
+              <button type="button" class="btn sm" id="arQCopyBtn">Copy Link</button>
+              <a class="btn sm primary" id="arQOpenBtn" href="${esc(r.authUrl || '#')}" target="_blank" rel="noopener noreferrer">Open Login ↗</a>
+            </div>
+          </label>
+          <div class="grid g2" style="gap:10px">
+            <label class="field"><span>Account Label (optional)</span>
+              <input id="arQLabel" placeholder="Auto-filled from your account email">
+            </label>
+            <label class="field"><span>Priority Tier</span>
+              <select id="arQTier">
+                <option value="1" selected>Tier 1 · Primary / Sub</option>
+                <option value="2">Tier 2 · Paid</option>
+                <option value="3">Tier 3 · Fallback</option>
+              </select>
+            </label>
+          </div>
+          ${canPaste ? `<label class="field"><span>${r.flowType === 'paste_code' ? 'Paste Code from Anthropic' : 'Waiting for automatic redirect… (or paste callback URL manually)'}</span>
+            <input id="arQCode" class="mono" autocomplete="off" spellcheck="false" placeholder="${esc(placeholder)}">
+          </label>` : ''}
+        </form>`;
+        $('#arQFootAct', m).innerHTML = `<button type="button" class="btn primary" id="arQExchBtn">${ico('check', 'sm')}Complete Connection</button>`;
+
+        $('#arQCopyBtn', m).onclick = () => copyText(r.authUrl, 'OAuth login link copied');
+        try { window.open(r.authUrl, '_blank', 'noopener,noreferrer'); } catch (_) {}
+
+        const submitManual = async () => {
+          const code = $('#arQCode', m).value.trim();
+          if (!code) { toastErr('Complete login in the browser or paste code/URL first'); return; }
+          const btn = $('#arQExchBtn', m);
+          btn.disabled = true;
+          try {
+            const res = await api('/api/ai-router/oauth/exchange', {
+              body: {
+                flowId: activeFlow.flowId,
+                code,
+                label: $('#arQLabel', m).value.trim(),
+                tier: parseInt($('#arQTier', m).value, 10) || 1,
+              },
+            });
+            stopPoll();
+            toast(`Connected ${res.account ? res.account.label : prov} via OAuth`);
+            m.close();
+            load();
+          } catch (ex) { toastErr(ex); }
+          btn.disabled = false;
+        };
+        $('#arQExchBtn', m).onclick = submitManual;
+        $('#arQForm', m).onsubmit = e => { e.preventDefault(); submitManual(); };
+
+        if (r.flowType === 'web_callback' || r.flowType === 'paste_callback') {
+          poll = setInterval(async () => {
+            if (!activeFlow || activeFlow.flowId !== r.flowId) return;
+            try {
+              const s = await api('/api/ai-router/oauth/status?flowId=' + encodeURIComponent(r.flowId));
+              if (s.done) {
+                stopPoll();
+                if (s.error) { toastErr(s.error); }
+                else if (s.account) {
+                  toast(`Connected ${s.account.label} via OAuth`);
+                  m.close();
+                  load();
+                }
+              }
+            } catch (_) {}
+          }, 1500);
+        }
+      };
+
+      try {
+        if (prov === 'google' && !(st && st.googleOAuthConfigured)) {
+          const webCb = (st && st.oauthCallbackUrl) || (location.origin + '/api/ai-router/oauth/callback');
+          $('#arQBody', m).innerHTML = `<form class="form" id="arGSetupForm">
+            <div class="note info" style="margin:0">Save your Google OAuth Client ID once on the server so <b>Connect Google</b> works in 1 click next time.</div>
+            <div class="grid g2" style="gap:10px">
+              <label class="field"><span>Google OAuth Client ID *</span>
+                <input name="clientId" class="mono" required placeholder="xxxx.apps.googleusercontent.com">
+              </label>
+              <label class="field"><span>Client Secret (if Web client)</span>
+                <input name="clientSecret" type="password" class="mono" autocomplete="off" placeholder="GOCSPX-... (optional for Desktop)">
+              </label>
+            </div>
+            <label class="field"><span>Redirect Mode</span>
+              <select name="redirectMode">
+                <option value="web">Direct Server Callback (${esc(webCb)})</option>
+                <option value="loopback">Localhost Loopback via contabo-ai-sync (http://localhost:8085/oauth2callback)</option>
+              </select>
+            </label>
+            <div class="dim" style="font-size:12px">Authorized Redirect URI to whitelist for Direct Server Callback: <code class="mono" style="user-select:all">${esc(webCb)}</code></div>
+          </form>`;
+          $('#arQFootAct', m).innerHTML = `<button type="button" class="btn" id="arGUseKeyBtn">Use AI Studio API Key Instead</button> <button type="button" class="btn primary" id="arGStartBtn">Save &amp; Continue ↗</button>`;
+          $('#arGUseKeyBtn', m).onclick = () => {
+            m.close();
+            openAccountModal({ provider: 'google', authMode: 'api_key', label: 'Gemini API Key', tier: 2, weight: 1, enabled: true });
+          };
+          $('#arGStartBtn', m).onclick = async () => {
+            const f = $('#arGSetupForm', m);
+            const cid = f.clientId.value.trim();
+            const csec = f.clientSecret.value.trim();
+            const rmode = f.redirectMode.value;
+            if (!cid) { toastErr('Client ID is required'); return; }
+            try {
+              await api('/api/ai-router/google-oauth-app', { body: { clientId: cid, clientSecret: csec } });
+              if (st) st.googleOAuthConfigured = true;
+              await startAndShowFlow({ clientId: cid, clientSecret: csec, redirectMode: rmode });
+            } catch (ex) { toastErr(ex); }
+          };
+          return;
+        }
+        await startAndShowFlow({});
+      } catch (ex) {
+        $('#arQBody', m).innerHTML = `<div class="note warn">${esc(ex.message || String(ex))}</div>`;
+      }
+    };
+
+    $('#arQuickConnectBar').onclick = e => {
+      const btn = e.target.closest('[data-quick-oauth]');
+      if (!btn) return;
+      openQuickOAuthModal(btn.dataset.quickOauth);
     };
 
     $('#arAddAccBtn').onclick = () => openAccountModal(null);

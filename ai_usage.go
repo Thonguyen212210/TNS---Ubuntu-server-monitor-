@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -1638,6 +1639,7 @@ func runAIDaemonCLI(hubURL, ingestKey string) error {
 	}
 
 	doPush(true, "startup")
+	startMacOAuthLoopbackRelays(ctx, hubURL, ingestKey)
 
 	go func() {
 		tick := time.NewTicker(5 * time.Minute)
@@ -1715,6 +1717,88 @@ func runAIDaemonCLI(hubURL, ingestKey string) error {
 			}
 		}
 	}
+}
+
+func startMacOAuthLoopbackRelays(ctx context.Context, hubURL, ingestKey string) {
+	handler := newOAuthLoopbackRelayHandler(hubURL, ingestKey)
+	for _, addr := range []string{"127.0.0.1:1455", "127.0.0.1:8085"} {
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			fmt.Printf("[%s] oauth-relay skip %s: %v\n", time.Now().Format(time.RFC3339), addr, err)
+			continue
+		}
+		srv := &http.Server{
+			Handler:           handler,
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		fmt.Printf("[%s] oauth-relay listening on http://%s\n", time.Now().Format(time.RFC3339), addr)
+		go func(s *http.Server) {
+			<-ctx.Done()
+			shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = s.Shutdown(shutCtx)
+		}(srv)
+		go func(s *http.Server, l net.Listener) {
+			_ = s.Serve(l)
+		}(srv, ln)
+	}
+}
+
+func newOAuthLoopbackRelayHandler(hubURL, ingestKey string) http.Handler {
+	hubURL = strings.TrimRight(strings.TrimSpace(hubURL), "/")
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		state := strings.TrimSpace(q.Get("state"))
+		code := strings.TrimSpace(q.Get("code"))
+		oauthErr := strings.TrimSpace(q.Get("error"))
+		if desc := strings.TrimSpace(q.Get("error_description")); oauthErr != "" && desc != "" {
+			oauthErr += ": " + desc
+		}
+		if state == "" || (code == "" && oauthErr == "") {
+			w.WriteHeader(http.StatusBadRequest)
+			writeOAuthCallbackHTML(w, "Invalid OAuth Callback", "Expected OAuth state and authorization code in query parameters.", false)
+			return
+		}
+
+		payload, _ := json.Marshal(map[string]string{
+			"state": state,
+			"code":  code,
+			"error": oauthErr,
+		})
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, hubURL+"/api/ai/oauth-relay", bytes.NewReader(payload))
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			writeOAuthCallbackHTML(w, "Relay Request Failed", err.Error(), false)
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-TNS-Ingest-Key", ingestKey)
+
+		resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			writeOAuthCallbackHTML(w, "Could Not Reach Contabo Hub", err.Error(), false)
+			return
+		}
+		defer resp.Body.Close()
+
+		var res struct {
+			OK      bool   `json:"ok"`
+			Title   string `json:"title"`
+			Message string `json:"message"`
+		}
+		rb, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
+		if json.Unmarshal(rb, &res) != nil || res.Title == "" {
+			w.WriteHeader(resp.StatusCode)
+			writeOAuthCallbackHTML(w, "Hub Relay Error", fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rb))), false)
+			return
+		}
+		fmt.Printf("[%s] oauth-relay -> %s (ok=%v)\n", time.Now().Format(time.RFC3339), res.Title, res.OK)
+		if resp.StatusCode >= 400 {
+			w.WriteHeader(resp.StatusCode)
+		}
+		writeOAuthCallbackHTML(w, res.Title, res.Message, res.OK)
+	})
 }
 
 func buildAIUsageReport(refreshQuota bool) AIUsageReport {

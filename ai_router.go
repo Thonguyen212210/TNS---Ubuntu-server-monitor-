@@ -166,10 +166,12 @@ type AIRouterSettings struct {
 }
 
 type AIRouterConfig struct {
-	Settings AIRouterSettings  `json:"settings"`
-	Accounts []AIRouterAccount `json:"accounts"`
-	APIKeys  []AIRouterAPIKey  `json:"apiKeys"`
-	Combos   []AIRouterCombo   `json:"combos"`
+	Settings           AIRouterSettings  `json:"settings"`
+	GoogleClientID     string            `json:"googleClientId,omitempty"`
+	GoogleClientSecret string            `json:"googleClientSecret,omitempty"`
+	Accounts           []AIRouterAccount `json:"accounts"`
+	APIKeys            []AIRouterAPIKey  `json:"apiKeys"`
+	Combos             []AIRouterCombo   `json:"combos"`
 }
 
 type AIRouterLogEntry struct {
@@ -1078,17 +1080,22 @@ func handleAIRouterState(w http.ResponseWriter, r *http.Request) {
 	combos := make([]AIRouterCombo, len(aiRouterCfg.Combos))
 	copy(combos, aiRouterCfg.Combos)
 	models := buildRouterModelsCatalogLocked()
+	googleOAuthReady := strings.TrimSpace(aiRouterCfg.GoogleClientID) != ""
+	googleClientMasked := maskSecret(aiRouterCfg.GoogleClientID)
 	aiRouterMu.RUnlock()
 
 	origin := effectiveOrigin(r)
 	writeJSON(w, map[string]any{
-		"settings":        settings,
-		"accounts":        accounts,
-		"apiKeys":         keys,
-		"combos":          combos,
-		"providers":       aiRouterProviders,
-		"availableModels": models,
-		"logs":            getRouterLogsCopy(),
+		"settings":              settings,
+		"accounts":              accounts,
+		"apiKeys":               keys,
+		"combos":                combos,
+		"providers":             aiRouterProviders,
+		"availableModels":       models,
+		"logs":                  getRouterLogsCopy(),
+		"googleOAuthConfigured": googleOAuthReady,
+		"googleClientPreview":   googleClientMasked,
+		"oauthCallbackUrl":      origin + "/api/ai-router/oauth/callback",
 		"endpoints": map[string]string{
 			"baseUrl":      origin + "/v1",
 			"openaiChat":   origin + "/v1/chat/completions",
@@ -2051,6 +2058,8 @@ func handleAIRouterOAuthStart(w http.ResponseWriter, r *http.Request) {
 		Email        string   `json:"email"`
 		ClientID     string   `json:"clientId"`
 		ClientSecret string   `json:"clientSecret"`
+		SaveDefaults bool     `json:"saveDefaults"`
+		RedirectMode string   `json:"redirectMode"` // web | loopback (for google)
 		AccountID    string   `json:"accountId"`
 		BaseURL      string   `json:"baseUrl"`
 		DefaultModel string   `json:"defaultModel"`
@@ -2082,7 +2091,7 @@ func handleAIRouterOAuthStart(w http.ResponseWriter, r *http.Request) {
 	}
 	state := hex.EncodeToString(stBuf)
 
-	var clientID, redirectURI, authURL, flowType, instructions string
+	var clientID, clientSecret, redirectURI, authURL, flowType, instructions string
 	q := url.Values{}
 
 	switch prov {
@@ -2102,7 +2111,7 @@ func handleAIRouterOAuthStart(w http.ResponseWriter, r *http.Request) {
 		q.Set("state", state)
 		authURL = claudeOAuthAuthURL + "?" + q.Encode()
 		flowType = "paste_code"
-		instructions = "1) Open the link and sign in with your Claude Pro/Max account. 2) Copy the Authentication Code (code#state) shown by Anthropic and paste it below."
+		instructions = "Sign in with Claude Pro/Max in the new tab, then copy the Authentication Code (code#state) and paste below."
 	case "codex":
 		clientID = strings.TrimSpace(req.ClientID)
 		if clientID == "" {
@@ -2121,16 +2130,37 @@ func handleAIRouterOAuthStart(w http.ResponseWriter, r *http.Request) {
 		q.Set("originator", "codex_cli_rs")
 		authURL = codexOAuthAuthURL + "?" + q.Encode()
 		flowType = "paste_callback"
-		instructions = "1) Open the link and sign in with your ChatGPT account. 2) When the browser redirects to localhost:1455/auth/callback?code=..., copy the full URL from the address bar and paste it below."
+		instructions = "Sign in with ChatGPT. If contabo-ai-sync is running on your Mac it auto-captures localhost:1455 — otherwise copy the redirected URL (?code=...) and paste below."
 	case "google":
 		clientID = strings.TrimSpace(req.ClientID)
+		clientSecret = strings.TrimSpace(req.ClientSecret)
 		if clientID == "" {
-			httpErr(w, 400, "Google OAuth requires your Google Cloud OAuth Client ID (or switch Auth Mode to API Key and paste AIza... from aistudio.google.com)")
+			aiRouterMu.RLock()
+			clientID = strings.TrimSpace(aiRouterCfg.GoogleClientID)
+			if clientSecret == "" {
+				clientSecret = strings.TrimSpace(aiRouterCfg.GoogleClientSecret)
+			}
+			aiRouterMu.RUnlock()
+		} else if req.SaveDefaults {
+			aiRouterMu.Lock()
+			aiRouterCfg.GoogleClientID = clientID
+			if clientSecret != "" {
+				aiRouterCfg.GoogleClientSecret = clientSecret
+			}
+			_ = saveAIRouterLocked()
+			aiRouterMu.Unlock()
+		}
+		if clientID == "" {
+			httpErr(w, 400, "Google OAuth requires a Google Cloud OAuth Client ID (save once in Google OAuth App setup, or switch to API Key mode AIza...)")
 			return
 		}
 		redirectURI = strings.TrimSpace(req.RedirectURI)
 		if redirectURI == "" {
-			redirectURI = effectiveOrigin(r) + "/api/ai-router/oauth/callback"
+			if req.RedirectMode == "loopback" {
+				redirectURI = "http://localhost:8085/oauth2callback"
+			} else {
+				redirectURI = effectiveOrigin(r) + "/api/ai-router/oauth/callback"
+			}
 		}
 		q.Set("response_type", "code")
 		q.Set("client_id", clientID)
@@ -2144,10 +2174,10 @@ func handleAIRouterOAuthStart(w http.ResponseWriter, r *http.Request) {
 		authURL = googleOAuthAuthURL + "?" + q.Encode()
 		if strings.Contains(redirectURI, "/api/ai-router/oauth/callback") {
 			flowType = "web_callback"
-			instructions = "1) Ensure this Authorized Redirect URI is added in your Google Cloud OAuth Client: " + redirectURI + "  2) Open the login link; after granting consent, this dialog will auto-save."
+			instructions = "Sign in with Google; this modal will auto-save as soon as the callback returns."
 		} else {
 			flowType = "paste_callback"
-			instructions = "Sign in with Google and paste the redirected callback URL (?code=...) below."
+			instructions = "Sign in with Google. If contabo-ai-sync is running on your Mac it auto-captures localhost:8085 — otherwise paste the redirected URL (?code=...) below."
 		}
 	}
 
@@ -2171,7 +2201,7 @@ func handleAIRouterOAuthStart(w http.ResponseWriter, r *http.Request) {
 		Verifier:     verifier,
 		RedirectURI:  redirectURI,
 		ClientID:     clientID,
-		ClientSecret: strings.TrimSpace(req.ClientSecret),
+		ClientSecret: clientSecret,
 		AccountObjID: strings.TrimSpace(req.ID),
 		Label:        strings.TrimSpace(req.Label),
 		Email:        strings.TrimSpace(req.Email),
@@ -2598,19 +2628,9 @@ p{color:#94a3b8;line-height:1.5}</style></head>
 		html.EscapeString(title), color, map[bool]string{true: "CONNECTED", false: "ERROR"}[ok], html.EscapeString(title), html.EscapeString(msg))
 }
 
-func handleAIRouterOAuthCallback(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	state := strings.TrimSpace(q.Get("state"))
-	code := strings.TrimSpace(q.Get("code"))
-	oauthErr := strings.TrimSpace(q.Get("error"))
-	if desc := strings.TrimSpace(q.Get("error_description")); oauthErr != "" && desc != "" {
-		oauthErr += ": " + desc
-	}
-
+func processOAuthCallback(ctx context.Context, state, code, oauthErr string) (int, string, string, bool, *AIRouterAccountPublic) {
 	if state == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		writeOAuthCallbackHTML(w, "Missing OAuth State", "No state parameter present in callback URL.", false)
-		return
+		return http.StatusBadRequest, "Missing OAuth State", "No state parameter present in callback URL.", false, nil
 	}
 
 	now := time.Now().UTC()
@@ -2625,38 +2645,31 @@ func handleAIRouterOAuthCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	if fl == nil {
 		aiRouterOAuthMu.Unlock()
-		w.WriteHeader(http.StatusNotFound)
-		writeOAuthCallbackHTML(w, "OAuth Session Expired", "This login link expired or does not match an active request. Generate a new link from AI Router.", false)
-		return
+		return http.StatusNotFound, "OAuth Session Expired", "This login link expired or does not match an active request. Generate a new link from AI Router.", false, nil
 	}
 	if fl.Done {
 		saved := fl.SavedAccount
 		errTxt := fl.DoneError
 		aiRouterOAuthMu.Unlock()
 		if errTxt != "" {
-			w.WriteHeader(http.StatusBadRequest)
-			writeOAuthCallbackHTML(w, "OAuth Connection Failed", errTxt, false)
-			return
+			return http.StatusBadRequest, "OAuth Connection Failed", errTxt, false, nil
 		}
 		name := "Account"
 		if saved != nil {
 			name = saved.Label
 		}
-		writeOAuthCallbackHTML(w, "AI Account Connected", name+" is saved to your AI Router pool.", true)
-		return
+		return http.StatusOK, "AI Account Connected", name + " is saved to your AI Router pool.", true, saved
 	}
 	if oauthErr != "" {
 		fl.Done = true
 		fl.DoneError = oauthErr
 		aiRouterOAuthMu.Unlock()
-		w.WriteHeader(http.StatusBadRequest)
-		writeOAuthCallbackHTML(w, "OAuth Declined", oauthErr, false)
-		return
+		return http.StatusBadRequest, "OAuth Declined", oauthErr, false, nil
 	}
 	flCopy := *fl
 	aiRouterOAuthMu.Unlock()
 
-	pub, err := completeOAuthFlowExchange(r.Context(), &flCopy, code, state)
+	pub, err := completeOAuthFlowExchange(ctx, &flCopy, code, state)
 	aiRouterOAuthMu.Lock()
 	if cur := aiRouterOAuthFlows[flCopy.FlowID]; cur != nil {
 		cur.Done = true
@@ -2670,9 +2683,86 @@ func handleAIRouterOAuthCallback(w http.ResponseWriter, r *http.Request) {
 	aiRouterOAuthMu.Unlock()
 
 	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		writeOAuthCallbackHTML(w, "Token Exchange Failed", err.Error(), false)
+		return http.StatusBadRequest, "Token Exchange Failed", err.Error(), false, nil
+	}
+	return http.StatusOK, "AI Account Connected", pub.Label + " is now active in your AI Router pool.", true, pub
+}
+
+func handleAIRouterOAuthCallback(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	state := strings.TrimSpace(q.Get("state"))
+	code := strings.TrimSpace(q.Get("code"))
+	oauthErr := strings.TrimSpace(q.Get("error"))
+	if desc := strings.TrimSpace(q.Get("error_description")); oauthErr != "" && desc != "" {
+		oauthErr += ": " + desc
+	}
+
+	status, title, msg, ok, _ := processOAuthCallback(r.Context(), state, code, oauthErr)
+	if status != http.StatusOK {
+		w.WriteHeader(status)
+	}
+	writeOAuthCallbackHTML(w, title, msg, ok)
+}
+
+func handleAIRouterOAuthRelay(w http.ResponseWriter, r *http.Request) {
+	if !validAIIngestKey(r) && (!validSession(r) || r.Header.Get("X-TNS") != "1") {
+		httpErr(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	writeOAuthCallbackHTML(w, "AI Account Connected", pub.Label+" is now active in your AI Router pool.", true)
+	var req struct {
+		State string `json:"state"`
+		Code  string `json:"code"`
+		Error string `json:"error"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		httpErr(w, 400, "invalid JSON")
+		return
+	}
+	status, title, msg, ok, pub := processOAuthCallback(r.Context(), strings.TrimSpace(req.State), strings.TrimSpace(req.Code), strings.TrimSpace(req.Error))
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":      ok,
+		"title":   title,
+		"message": msg,
+		"account": pub,
+	})
+}
+
+func handleAIRouterGoogleAppSave(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ClientID     string `json:"clientId"`
+		ClientSecret string `json:"clientSecret"`
+		Clear        bool   `json:"clear"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		httpErr(w, 400, "invalid JSON")
+		return
+	}
+	aiRouterMu.Lock()
+	defer aiRouterMu.Unlock()
+	if req.Clear {
+		aiRouterCfg.GoogleClientID = ""
+		aiRouterCfg.GoogleClientSecret = ""
+	} else {
+		cid := strings.TrimSpace(req.ClientID)
+		if cid == "" {
+			httpErr(w, 400, "clientId is required")
+			return
+		}
+		aiRouterCfg.GoogleClientID = cid
+		if sec := strings.TrimSpace(req.ClientSecret); sec != "" {
+			aiRouterCfg.GoogleClientSecret = sec
+		}
+	}
+	if err := saveAIRouterLocked(); err != nil {
+		httpErr(w, 500, "save failed: "+err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{
+		"ok":                    true,
+		"googleOAuthConfigured": aiRouterCfg.GoogleClientID != "",
+		"googleClientPreview":   maskSecret(aiRouterCfg.GoogleClientID),
+	})
 }
