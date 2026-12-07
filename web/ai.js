@@ -18,6 +18,7 @@ pages.ai = {
           <button class="btn sm" id="aiMacSyncBtn" title="Trigger all connected Macs to push Claude project tokens now">${ico('refresh', 'sm')}<span>Sync Macs</span><span class="badge" id="aiMacCntBadge" style="margin-left:4px;font-size:10.5px">0</span></button>
           <button class="btn sm" id="aiMacSetupBtn" title="View synced Macs &amp; copy 1-line macOS sync agent installer">${ico('plus', 'sm')}Macs</button>
           <button class="btn sm" id="aiBillingBtn">${ico('edit', 'sm')}Rates &amp; Budget</button>
+          <a class="btn sm" href="#/ai-router" title="Open multi-account AI Router (9Router)">${ico('route', 'sm')}AI Router</a>
           <button class="btn sm primary" id="aiSyncBtn">${ico('refresh', 'sm')}Sync Now</button>
         </div>
       </div>
