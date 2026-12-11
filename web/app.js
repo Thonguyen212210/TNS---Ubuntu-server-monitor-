@@ -42,7 +42,7 @@ const levelColor = p => p >= 90 ? 'var(--bad)' : p >= 70 ? 'var(--warn)' : 'var(
 
 // ================= api =================
 function isHubOnlyPath(path) {
-  return path.startsWith('/api/auth') || path.startsWith('/api/nodes') || path.startsWith('/api/azure') || path.startsWith('/api/routes') || path.startsWith('/api/ai-router');
+  return path.startsWith('/api/auth') || path.startsWith('/api/nodes') || path.startsWith('/api/azure') || path.startsWith('/api/routes') || path.startsWith('/api/ai-router') || path.startsWith('/api/browser');
 }
 async function api(path, opts = {}) {
   const o = { method: opts.method || (opts.body !== undefined ? 'POST' : 'GET'), headers: { 'X-TNS': '1' } };
@@ -477,7 +477,7 @@ function getNav() {
       ['Azure Cloud', [['azure', 'cloud', 'Infrastructure & Network'], ['tailscale', 'tailscale', 'Tailscale VPN']]],
       ['Monitoring', mon],
       ['Security', [['firewall', 'shield', 'OS Firewall']]],
-      ['Server Resources', [['apps', 'box', 'Apps & Services'], ['files', 'folder', 'Files'], ['terminal', 'term', 'Terminal']]],
+      ['Server Resources', [['apps', 'box', 'Apps & Services'], ['files', 'folder', 'Files'], ['browser', 'globe', 'Web Browser'], ['terminal', 'term', 'Terminal']]],
       ['Administration', [['settings', 'gear', 'Settings']]],
     ];
   }
@@ -488,7 +488,7 @@ function getNav() {
   if (S.tailscale) secNet.push(['tailscale', 'tailscale', 'Tailscale VPN']);
   return [
     ['Monitoring', mon],
-    ['Applications & Host', [['apps', 'box', 'Apps & Services'], ['files', 'folder', 'Files'], ['terminal', 'term', 'Terminal']]],
+    ['Applications & Host', [['apps', 'box', 'Apps & Services'], ['files', 'folder', 'Files'], ['browser', 'globe', 'Web Browser'], ['terminal', 'term', 'Terminal']]],
     ['Security & Network', secNet],
     ['Administration', [['settings', 'gear', 'Settings']]],
   ];

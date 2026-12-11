@@ -24,7 +24,7 @@ import (
 //go:embed web
 var webFS embed.FS
 
-const appVersion = "1.4.2"
+const appVersion = "1.5.0"
 
 var (
 	flagAddr      = flag.String("addr", ":1611", "listen address")
@@ -94,6 +94,7 @@ func main() {
 	loadAIRouter()
 	initAzure()
 	initServerMeta()
+	initBrowser()
 	startAIUsageCollector()
 	if *flagDemo {
 		initDemo()
@@ -224,6 +225,15 @@ func main() {
 	mux.HandleFunc("POST /api/files/save", auth(nodeProxy(handleFilesSave)))
 	mux.HandleFunc("POST /api/files/upload", auth(nodeProxy(handleFilesUpload)))
 	mux.HandleFunc("POST /api/files/op", auth(nodeProxy(handleFilesOp)))
+
+	// Cloud Browser (on-demand sandboxed Chromium + Direct URL Downloader)
+	mux.HandleFunc("GET /api/browser/state", auth(handleBrowserState))
+	mux.HandleFunc("POST /api/browser/start", auth(handleBrowserStart))
+	mux.HandleFunc("POST /api/browser/stop", auth(handleBrowserStop))
+	mux.HandleFunc("POST /api/browser/fetch-url", auth(handleBrowserFetchURL))
+	mux.HandleFunc("GET /api/browser/download", auth(handleBrowserDownloadFile))
+	mux.HandleFunc("POST /api/browser/downloads/delete", auth(handleBrowserDeleteFile))
+	mux.HandleFunc("GET /ws/browser", auth(handleBrowserWS))
 
 	// terminal (node-aware via proxyTerminalWS)
 	mux.HandleFunc("GET /ws/term", auth(handleTerminal))
